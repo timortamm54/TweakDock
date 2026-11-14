@@ -1,0 +1,4674 @@
+﻿<#
+.SYNOPSIS
+    Оптимизатор Windows (WinOptimizer): очистка, настройка и обслуживание Windows 10/11.
+
+.DESCRIPTION
+    Графическая программа на PowerShell 5.1 (Windows Forms) без внешних зависимостей:
+    очистка мусора, ~70 обратимых настроек системы, удаление встроенных приложений,
+    автозагрузка, поиск крупных файлов и дубликатов, диагностика, светлая и тёмная тема.
+
+    Версия : 1.0
+    Автор  : Timortamm
+    Лицензия: MIT (см. файл LICENSE). Исходный код открыт: читайте, изменяйте, распространяйте.
+    Запуск : двойной щелчок по «Запустить_Оптимизатор.bat» (права администратора запрашиваются сами)
+             либо: powershell -NoProfile -ExecutionPolicy Bypass -File WinOptimizer.ps1
+    Данные : C:\ProgramData\WinOptimizer (журнал, резервная копия служб, настройки, звуки)
+
+    ВНИМАНИЕ: программа изменяет системные настройки. Перед применением создаётся точка восстановления.
+    Все настройки обратимы. Используйте на свой риск.
+#>
+# ==========================================================================
+#  Оптимизатор Windows  (Windows 10 / 11, PowerShell 5.1)
+#  Очистка мусора, твики системы, удаление лишних приложений,
+#  автозагрузка, обслуживание. Все твики обратимы (галочка снята = по умолчанию).
+# ==========================================================================
+$ErrorActionPreference = 'Continue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -Name Win -Namespace Native -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr hWnd, string subApp, string subIdList);
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+[DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+[DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint ms);
+[DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint ms);
+[DllImport("user32.dll", EntryPoint = "GetWindowLongW")] public static extern int GetWindowLong(IntPtr h, int index);
+[DllImport("user32.dll", EntryPoint = "SetWindowLongW")] public static extern int SetWindowLong(IntPtr h, int index, int value);
+'@
+# чёткое отображение на экранах с масштабом 125-200%
+try { [void][Native.Win]::SetProcessDPIAware() } catch {}
+[System.Windows.Forms.Application]::EnableVisualStyles()
+try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch {}
+$script:Scale = 1.0
+try { $g0 = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:Scale = [double]($g0.DpiX / 96.0); $g0.Dispose() } catch {}
+
+# ---------- 0. Права администратора ----------
+$principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show('Для работы нужны права администратора.', 'Оптимизатор Windows') | Out-Null
+    }
+    exit
+}
+
+# ---------- 1. Журнал ----------
+$script:LogDir  = Join-Path $env:ProgramData 'WinOptimizer'
+$script:LogFile = Join-Path $script:LogDir 'log.txt'
+if (-not (Test-Path $script:LogDir)) { New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null }
+$script:txtLog = $null
+$script:ScriptPath = $PSCommandPath
+# общее состояние между окном и фоновыми потоками
+$script:LogQ = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+$script:Sync = [hashtable]::Synchronized(@{ Cancel = $false; Progress = ''; Result = $null; Error = $null })
+
+function Write-Log([string]$msg) {
+    $line = '{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $msg
+    try { Add-Content -LiteralPath $script:LogFile -Value ((Get-Date -Format 's') + '  ' + $msg) -Encoding UTF8 } catch {}
+    if ($script:LogQ) { $script:LogQ.Enqueue($line) }
+}
+function Show-Msg([string]$text, [string]$icon = 'Information') {
+    if ($icon -eq 'Warning' -or $icon -eq 'Error') { Play-Sound 'error' }
+    [System.Windows.Forms.MessageBox]::Show($text, 'Оптимизатор Windows', 'OK', $icon) | Out-Null
+}
+function Ask-Yes([string]$text) {
+    $r = ([System.Windows.Forms.MessageBox]::Show($text, 'Оптимизатор Windows', 'YesNo', 'Question') -eq 'Yes')
+    if ($r) { Play-Sound 'select' } else { Play-Sound 'back' }
+    return $r
+}
+# ---------- 2. Реестр ----------
+function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+}
+function Get-Reg($Path, $Name) {
+    try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
+}
+function Remove-Reg($Path, $Name) {
+    try { Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop } catch {}
+}
+
+function Format-Size([double]$b) {
+    if ($b -ge 1GB) { return ('{0:N2} ГБ' -f ($b / 1GB)) }
+    if ($b -ge 1MB) { return ('{0:N1} МБ' -f ($b / 1MB)) }
+    if ($b -ge 1KB) { return ('{0:N0} КБ' -f ($b / 1KB)) }
+    return ('{0} Б' -f [long]$b)
+}
+
+# ---------- 3. Точка восстановления ----------
+function New-RestorePoint([string]$desc) {
+    try {
+        Enable-ComputerRestore -Drive ($env:SystemDrive + '\') -ErrorAction SilentlyContinue
+        # по умолчанию Windows разрешает точку не чаще раза в 24 часа
+        Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' 'SystemRestorePointCreationFrequency' 0
+        Checkpoint-Computer -Description $desc -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
+        Remove-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' 'SystemRestorePointCreationFrequency'
+        Write-Log "Точка восстановления создана: $desc"
+        return $true
+    } catch {
+        Write-Log ('Не удалось создать точку восстановления: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+# ==========================================================================
+#  ТВИКИ
+# ==========================================================================
+$script:Tweaks = New-Object System.Collections.Generic.List[object]
+$CatOrder = @('Производительность', 'Игры и задержки', 'Приватность', 'Службы и задачи', 'Интерфейс', 'Проводник')
+
+function R1($path, $name, $on, $off, $type = 'DWord') { return , @($path, $name, $on, $off, $type) }
+
+# Level: 0 = только вручную, 1 = «безопасный» профиль, 2 = «игровой», 3 = «максимум»
+function Add-Tweak {
+    param(
+        [string]$Id, [string]$Cat, [string]$Name, [string]$Desc, [string]$Risk = 'Низкий',
+        $Items = $null, [scriptblock]$Check = $null, [scriptblock]$On = $null, [scriptblock]$Off = $null,
+        [int]$SvcTarget = 0, [string]$Svc = '', $Tasks = $null, [int]$Level = 0,
+        [switch]$Explorer, [switch]$Rec, [switch]$Reboot
+    )
+    # @((R1 ...)) с одним элементом PowerShell «разворачивает» в плоский массив - возвращаем вложенность
+    if ($Items -and ($Items[0] -is [string])) { $Items = , $Items }
+    if ($Rec) { $Level = 1 }
+    $script:Tweaks.Add([pscustomobject]@{
+        Id = $Id; Cat = $Cat; Name = $Name; Desc = $Desc; Risk = $Risk
+        Items = $Items; Check = $Check; On = $On; Off = $Off
+        Svc = $Svc; SvcTarget = $SvcTarget; Tasks = $Tasks; Level = $Level
+        Explorer = [bool]$Explorer; Rec = [bool]$Rec; Reboot = [bool]$Reboot
+    })
+}
+
+# ---- резервная копия начального состояния служб (для возврата) ----
+$script:SvcBackup = Join-Path $script:LogDir 'services-backup.txt'
+function Get-SvcBackup([string]$name) {
+    if (Test-Path -LiteralPath $script:SvcBackup) {
+        foreach ($l in (Get-Content -LiteralPath $script:SvcBackup)) {
+            $p = $l -split '=', 2
+            if ($p[0] -eq $name) { return $p[1] }
+        }
+    }
+    return $null
+}
+function Save-SvcBackup([string]$name) {
+    if (Get-SvcBackup $name) { return }
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $name
+    $st = Get-Reg $k 'Start'
+    $dl = Get-Reg $k 'DelayedAutostart'
+    if ($null -eq $dl) { $dl = 0 }
+    Add-Content -LiteralPath $script:SvcBackup -Value ($name + '=' + $st + '|' + $dl)
+}
+function Restore-SvcStart([string]$name, [int]$fallbackStart) {
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $name
+    $b = Get-SvcBackup $name
+    if ($b) {
+        $parts = $b -split '\|'
+        Set-Reg $k 'Start' ([int]$parts[0])
+        if ([int]$parts[1] -eq 1) { Set-Reg $k 'DelayedAutostart' 1 } else { Remove-Reg $k 'DelayedAutostart' }
+    } else {
+        Set-Reg $k 'Start' $fallbackStart
+    }
+}
+
+# ---- запланированные задачи ----
+function Split-TaskPath([string]$full) {
+    $i = $full.LastIndexOf('\')
+    return @($full.Substring(0, $i + 1), $full.Substring($i + 1))
+}
+function Get-ExistingTasks($list) {
+    $res = @()
+    foreach ($e in $list) {
+        $pp = Split-TaskPath $e
+        $tk = Get-ScheduledTask -TaskPath $pp[0] -TaskName $pp[1] -ErrorAction SilentlyContinue
+        if ($tk) { $res += $tk }
+    }
+    return $res
+}
+
+# ---- параметры электропитания (только «от сети», текущая схема) ----
+function Get-PowerAC([string]$sub, [string]$set) {
+    $o = (powercfg /query SCHEME_CURRENT $sub $set) -join "`n"
+    $m = [regex]::Matches($o, '0x[0-9a-fA-F]{8}')
+    if ($m.Count -ge 2) { return [Convert]::ToInt32($m[$m.Count - 2].Value, 16) }
+    return $null
+}
+function Set-PowerAC([string]$sub, [string]$set, [int]$val) {
+    powercfg /setacvalueindex SCHEME_CURRENT $sub $set $val | Out-Null
+    powercfg /setactive SCHEME_CURRENT | Out-Null
+}
+
+function Get-TweakBlock($x) {
+    if ($x -is [scriptblock]) { return $x }
+    return [scriptblock]::Create([string]$x)
+}
+
+function Test-Tweak($t) {
+    try {
+        if ($t.Items) {
+            foreach ($i in $t.Items) {
+                $v = Get-Reg $i[0] $i[1]
+                if ($null -eq $v -or ("$v" -ne "$($i[2])")) { return $false }
+            }
+            return $true
+        }
+        if ($t.Svc) {
+            $v = Get-Reg ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc) 'Start'
+            return ($null -ne $v -and [int]$v -eq $t.SvcTarget)
+        }
+        if ($t.Tasks) {
+            $ex = @(Get-ExistingTasks $t.Tasks)
+            if ($ex.Count -eq 0) { return $false }
+            foreach ($x in $ex) { if ($x.State -ne 'Disabled') { return $false } }
+            return $true
+        }
+        return [bool](& (Get-TweakBlock $t.Check))
+    } catch { return $false }
+}
+
+function Invoke-Tweak($t, [bool]$enable) {
+    if ($t.Items) {
+        foreach ($i in $t.Items) {
+            if ($enable) { Set-Reg $i[0] $i[1] $i[2] $i[4] }
+            elseif ($null -eq $i[3]) { Remove-Reg $i[0] $i[1] }
+            else { Set-Reg $i[0] $i[1] $i[3] $i[4] }
+        }
+    } elseif ($t.Svc) {
+        $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc
+        if ($enable) {
+            Save-SvcBackup $t.Svc
+            Set-Reg $k 'Start' $t.SvcTarget
+            Remove-Reg $k 'DelayedAutostart'
+            Stop-Service -Name $t.Svc -Force -ErrorAction SilentlyContinue
+        } else {
+            Restore-SvcStart $t.Svc 3
+        }
+    } elseif ($t.Tasks) {
+        foreach ($e in $t.Tasks) {
+            $pp = Split-TaskPath $e
+            if ($enable) { Disable-ScheduledTask -TaskPath $pp[0] -TaskName $pp[1] -ErrorAction SilentlyContinue | Out-Null }
+            else { Enable-ScheduledTask -TaskPath $pp[0] -TaskName $pp[1] -ErrorAction SilentlyContinue | Out-Null }
+        }
+    } else {
+        if ($enable) { & (Get-TweakBlock $t.On) } else { & (Get-TweakBlock $t.Off) }
+    }
+}
+
+$adv  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$expl = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer'
+$cdm  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager'
+$guidRx = '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})'
+
+# ----- Производительность -----
+$C = 'Производительность'
+Add-Tweak -Id 'power' -Cat $C -Name 'План питания «Максимальная производительность»' -Risk 'Только ПК' `
+    -Desc 'Для настольных ПК: меньше задержек при работе. На ноутбуках греет и быстрее садит батарею.' `
+    -Check { ((powercfg /getactivescheme) -join ' ') -match 'e9a42b02-d5df-448d-aa00-03f14749eb61|8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|Ultimate|High performance|Максимальная|Высокая' } `
+    -On {
+        $out = (powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61) -join ' '
+        if ($out -match $guidRx) { powercfg /setactive $Matches[1] }
+        else { powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c }
+    } `
+    -Off {
+        powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            $o = (powercfg -duplicatescheme 381b4222-f694-41f0-9685-ff5bb260df2e) -join ' '
+            if ($o -match $guidRx) { powercfg /setactive $Matches[1] }
+        }
+    }
+
+Add-Tweak -Id 'bgapps' -Cat $C -Name 'Запретить фоновую работу приложений Store' -Rec `
+    -Desc 'Приложения из Microsoft Store перестают работать в фоне и тратить ресурсы.' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications' 'GlobalUserDisabled' 1 0),
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'BackgroundAppGlobalToggle' 0 1))
+
+Add-Tweak -Id 'dopt' -Cat $C -Name 'Отключить раздачу обновлений другим ПК (Delivery Optimization)' -Rec `
+    -Desc 'Windows скачивает обновления только с серверов Microsoft и не раздаёт их другим компьютерам.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 0 $null))
+
+Add-Tweak -Id 'edge' -Cat $C -Name 'Edge: убрать ускоренный запуск и работу в фоне' -Rec `
+    -Desc 'Edge не прогружается при входе в Windows и не висит в памяти после закрытия.' `
+    -Items @(
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'StartupBoostEnabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'BackgroundModeEnabled' 0 $null))
+
+Add-Tweak -Id 'faststart' -Cat $C -Name 'Отключить быстрый запуск (Fast Startup)' -Rec `
+    -Desc 'Полноценное выключение вместо полусна: меньше глюков драйверов и проблем при двойной загрузке.' `
+    -Items @((R1 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' 'HiberbootEnabled' 0 1))
+
+Add-Tweak -Id 'hiber' -Cat $C -Name 'Отключить гибернацию (удаляет hiberfil.sys)' -Risk 'Средний' `
+    -Desc 'Освобождает несколько ГБ на диске. Ноутбукам гибернация может быть нужна.' `
+    -Check { (Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled') -eq 0 } `
+    -On { powercfg /h off } -Off { powercfg /h on }
+
+Add-Tweak -Id 'vfx' -Cat $C -Name 'Меньше анимаций интерфейса' -Explorer `
+    -Desc 'Отключает анимации панели задач и окон, тени списков. Заметно на слабых ПК.' `
+    -Items @(
+        (R1 $adv 'TaskbarAnimations' 0 1),
+        (R1 $adv 'ListviewShadow' 0 1),
+        (R1 'HKCU:\Control Panel\Desktop\WindowMetrics' 'MinAnimate' '0' '1' 'String'))
+
+Add-Tweak -Id 'storsense' -Cat $C -Name 'Включить «Контроль памяти» (Storage Sense)' -Rec `
+    -Desc 'Windows сам чистит временные файлы и корзину по расписанию.' `
+    -Items @((R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' '01' 1 0))
+
+Add-Tweak -Id 'menudelay' -Cat $C -Name 'Быстрое появление меню (50 мс вместо 400 мс)' -Rec `
+    -Desc 'Подменю открываются почти мгновенно. Вступает в силу после перезахода в систему.' `
+    -Items @((R1 'HKCU:\Control Panel\Desktop' 'MenuShowDelay' '50' '400' 'String'))
+
+Add-Tweak -Id 'jpeg' -Cat $C -Name 'Обои рабочего стола без сжатия' `
+    -Desc 'Качество JPEG-обоев 100% (по умолчанию Windows сжимает).' `
+    -Items @((R1 'HKCU:\Control Panel\Desktop' 'JPEGImportQuality' 100 $null))
+
+Add-Tweak -Id 'mouse' -Cat $C -Name 'Отключить ускорение мыши' `
+    -Desc 'Точность указателя «как есть». Применяется после перезахода в систему.' `
+    -Items @(
+        (R1 'HKCU:\Control Panel\Mouse' 'MouseSpeed' '0' '1' 'String'),
+        (R1 'HKCU:\Control Panel\Mouse' 'MouseThreshold1' '0' '6' 'String'),
+        (R1 'HKCU:\Control Panel\Mouse' 'MouseThreshold2' '0' '10' 'String'))
+
+# ----- Приватность -----
+$C = 'Приватность'
+Add-Tweak -Id 'tele' -Cat $C -Name 'Отключить необязательную телеметрию и CEIP' -Rec `
+    -Desc 'Минимальный уровень диагностики, отключены программа улучшения качества и AIT. Базовый минимум Windows всё равно отправляет.' `
+    -Items @(
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection' 'AllowTelemetry' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\SQMClient\Windows' 'CEIPEnable' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppCompat' 'AITEnable' 0 $null))
+
+Add-Tweak -Id 'diagtrack' -Cat $C -Name 'Остановить службу телеметрии (DiagTrack)' `
+    -Desc 'Служба «Функциональные возможности для подключённых пользователей и телеметрия».' `
+    -Check { (Get-Service -Name DiagTrack -ErrorAction Stop).StartType -eq 'Disabled' } `
+    -On { Set-Service -Name DiagTrack -StartupType Disabled; Stop-Service -Name DiagTrack -Force -ErrorAction SilentlyContinue } `
+    -Off { Set-Service -Name DiagTrack -StartupType Automatic; Start-Service -Name DiagTrack -ErrorAction SilentlyContinue }
+
+Add-Tweak -Id 'ads' -Cat $C -Name 'Убрать рекламу и «рекомендации» Windows' -Rec `
+    -Desc 'Предложения в Пуске, настройках и на экране блокировки, автоустановка рекомендуемых приложений.' `
+    -Items @(
+        (R1 $cdm 'SubscribedContent-338389Enabled' 0 $null),
+        (R1 $cdm 'SubscribedContent-338387Enabled' 0 $null),
+        (R1 $cdm 'SubscribedContent-338393Enabled' 0 $null),
+        (R1 $cdm 'SubscribedContent-353694Enabled' 0 $null),
+        (R1 $cdm 'SubscribedContent-353696Enabled' 0 $null),
+        (R1 $cdm 'SubscribedContent-310093Enabled' 0 $null),
+        (R1 $cdm 'SystemPaneSuggestionsEnabled' 0 $null),
+        (R1 $cdm 'SilentInstalledAppsEnabled' 0 $null))
+
+Add-Tweak -Id 'adid' -Cat $C -Name 'Отключить рекламный идентификатор' -Rec `
+    -Desc 'Приложения не связывают вашу активность в единый рекламный профиль.' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo' 'Enabled' 0 $null),
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy' 'TailoredExperiencesWithDiagnosticDataEnabled' 0 $null))
+
+Add-Tweak -Id 'websearch' -Cat $C -Name 'Убрать веб-результаты Bing из поиска Пуска' -Explorer -Rec `
+    -Desc 'В поиске только ваши приложения, файлы и настройки. Полностью работает после перезахода.' `
+    -Items @((R1 'HKCU:\Software\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 1 $null))
+
+Add-Tweak -Id 'copilot' -Cat $C -Name 'Отключить Windows Copilot и его кнопку' -Explorer -Rec `
+    -Desc 'Политика отключения Copilot и скрытая кнопка на панели задач.' `
+    -Items @(
+        (R1 'HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 1 $null),
+        (R1 $adv 'ShowCopilotButton' 0 1))
+
+Add-Tweak -Id 'recall' -Cat $C -Name 'Запретить ИИ-анализ данных (Recall)' `
+    -Desc 'Политика DisableAIDataAnalysis. Актуально для Copilot+ ПК.' `
+    -Items @(
+        (R1 'HKCU:\Software\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 1 $null))
+
+Add-Tweak -Id 'widgets' -Cat $C -Name 'Отключить Виджеты (новости и погода на панели)' -Explorer -Rec `
+    -Desc 'Политика, которая переживает обновления Windows.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 0 $null))
+
+Add-Tweak -Id 'wer' -Cat $C -Name 'Отключить отправку отчётов об ошибках' `
+    -Desc 'Windows не отправляет отчёты о сбоях в Microsoft.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' 'Disabled' 1 $null))
+
+Add-Tweak -Id 'inking' -Cat $C -Name 'Отключить сбор данных рукописного ввода и запросы отзывов' `
+    -Desc 'Не собираются данные набора/рукописи, не показываются запросы «оцените Windows».' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\Input\TIPC' 'Enabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\TabletPC' 'PreventHandwritingDataSharing' 1 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\HandwritingErrorReports' 'PreventHandwritingErrorReports' 1 $null),
+        (R1 'HKCU:\Software\Microsoft\Siuf\Rules' 'NumberOfSIUFInPeriod' 0 $null))
+
+Add-Tweak -Id 'location' -Cat $C -Name 'Запретить доступ приложений к местоположению' -Risk 'Средний' `
+    -Desc 'Сломает погоду, карты и любые приложения, которым нужна геолокация.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' 'Value' 'Deny' $null 'String'))
+
+# ----- Интерфейс -----
+$C = 'Интерфейс'
+Add-Tweak -Id 'taskleft' -Cat $C -Name 'Кнопка «Пуск» слева (Windows 11)' -Explorer `
+    -Desc 'Выравнивание панели задач по левому краю.' `
+    -Items @((R1 $adv 'TaskbarAl' 0 1))
+
+Add-Tweak -Id 'searchbox' -Cat $C -Name 'Скрыть поиск на панели задач' -Explorer `
+    -Desc 'Поиск остаётся доступен через Пуск и Win+S.' `
+    -Items @((R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' 'SearchboxTaskbarMode' 0 2))
+
+Add-Tweak -Id 'taskview' -Cat $C -Name 'Скрыть кнопку «Представление задач»' -Explorer `
+    -Desc 'Win+Tab продолжает работать.' `
+    -Items @((R1 $adv 'ShowTaskViewButton' 0 1))
+
+Add-Tweak -Id 'endtask' -Cat $C -Name '«Завершить задачу» в меню панели задач' -Explorer -Rec `
+    -Desc 'Зависшее приложение можно закрыть правым кликом по значку, без Диспетчера задач (Windows 11).' `
+    -Items @((R1 ($adv + '\TaskbarDeveloperSettings') 'TaskbarEndTask' 1 0))
+
+Add-Tweak -Id 'fileext' -Cat $C -Name 'Показывать расширения файлов' -Explorer -Rec `
+    -Desc 'Видно разницу между .pdf и .pdf.exe — простая защита от маскировки вирусов.' `
+    -Items @((R1 $adv 'HideFileExt' 0 1))
+
+Add-Tweak -Id 'sticky' -Cat $C -Name 'Отключить залипание клавиш (окно после 5×Shift)' -Rec `
+    -Desc 'Не появляются всплывающие окна специальных возможностей.' `
+    -Items @(
+        (R1 'HKCU:\Control Panel\Accessibility\StickyKeys' 'Flags' '506' '510' 'String'),
+        (R1 'HKCU:\Control Panel\Accessibility\Keyboard Response' 'Flags' '122' '126' 'String'),
+        (R1 'HKCU:\Control Panel\Accessibility\ToggleKeys' 'Flags' '58' '62' 'String'))
+
+Add-Tweak -Id 'recommended' -Cat $C -Name 'Скрыть раздел «Рекомендуемое» в Пуске' -Explorer `
+    -Desc 'Без недавних файлов и предложений внизу меню Пуск.' `
+    -Items @(
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideRecommendedSection' 1 $null),
+        (R1 $adv 'Start_IrisRecommendations' 0 1))
+
+Add-Tweak -Id 'ctxmenu' -Cat $C -Name 'Классическое контекстное меню (Windows 11)' -Explorer `
+    -Desc 'Полное меню правого клика сразу, без «Показать дополнительные параметры».' `
+    -Check { Test-Path 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32' } `
+    -On {
+        $k = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32'
+        New-Item -Path $k -Force | Out-Null
+        Set-ItemProperty -Path $k -Name '(default)' -Value ''
+    } `
+    -Off { Remove-Item -Path 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}' -Recurse -Force -ErrorAction SilentlyContinue }
+
+# ----- Проводник -----
+$C = 'Проводник'
+$clsHome = 'HKCU:\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}'
+$clsGal  = 'HKCU:\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}'
+$clsNet  = 'HKCU:\Software\Classes\CLSID\{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}'
+$clsBin  = 'HKCU:\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}'
+
+Add-Tweak -Id 'launchto' -Cat $C -Name 'Открывать Проводник на «Этот компьютер»' -Explorer -Rec `
+    -Desc 'Вместо страницы «Главная» с недавними файлами.' `
+    -Items @((R1 $adv 'LaunchTo' 1 2))
+
+Add-Tweak -Id 'navhome' -Cat $C -Name 'Скрыть «Главная» в панели навигации' -Explorer `
+    -Desc 'Убирает пункт «Главная» слева.' `
+    -Items @((R1 $clsHome 'System.IsPinnedToNameSpaceTree' 0 1))
+
+Add-Tweak -Id 'navgallery' -Cat $C -Name 'Скрыть «Галерея» в панели навигации' -Explorer `
+    -Desc 'Убирает пункт «Галерея» слева.' `
+    -Items @((R1 $clsGal 'System.IsPinnedToNameSpaceTree' 0 1))
+
+Add-Tweak -Id 'navnet' -Cat $C -Name 'Скрыть «Сеть» в панели навигации' -Explorer `
+    -Desc 'Убирает пункт «Сеть» слева.' `
+    -Items @((R1 $clsNet 'System.IsPinnedToNameSpaceTree' 0 1))
+
+Add-Tweak -Id 'navbin' -Cat $C -Name 'Показать «Корзину» в панели навигации' -Explorer `
+    -Desc 'Корзина доступна прямо из Проводника.' `
+    -Items @((R1 $clsBin 'System.IsPinnedToNameSpaceTree' 1 0))
+
+Add-Tweak -Id 'deskbin' -Cat $C -Name 'Скрыть значок «Корзина» на рабочем столе' -Explorer `
+    -Desc 'Чистый рабочий стол. Корзину можно открыть из Проводника.' `
+    -Items @((R1 ($expl + '\HideDesktopIcons\NewStartPanel') '{645FF040-5081-101B-9F08-00AA002F954E}' 1 $null))
+
+Add-Tweak -Id 'compact' -Cat $C -Name 'Компактный вид Проводника' -Explorer `
+    -Desc 'Более плотные списки файлов.' `
+    -Items @((R1 $adv 'UseCompactMode' 1 0))
+
+Add-Tweak -Id 'recent' -Cat $C -Name 'Не хранить историю: недавние и частые файлы' -Explorer `
+    -Desc 'Проводник и Пуск не запоминают, что вы открывали.' `
+    -Items @(
+        (R1 $expl 'ShowRecent' 0 1),
+        (R1 $expl 'ShowFrequent' 0 1),
+        (R1 $expl 'ShowCloudFilesInQuickAccess' 0 1),
+        (R1 $adv 'Start_TrackDocs' 0 1))
+
+# ==========================================================================
+#  ДОПОЛНИТЕЛЬНЫЕ НАСТРОЙКИ (результат расширенного исследования)
+# ==========================================================================
+$sysProf = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+
+# ----- Производительность (дополнительно) -----
+$C = 'Производительность'
+Add-Tweak -Id 'startdelay' -Cat $C -Name 'Убрать задержку запуска программ автозагрузки (~10 сек)' -Rec `
+    -Desc 'Windows специально откладывает запуск автозагрузки после входа. Программы стартуют сразу.' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' 'StartupDelayInMSec' 0 $null),
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' 'WaitForIdleState' 0 $null))
+
+Add-Tweak -Id 'noautoreboot' -Cat $C -Name 'Не перезагружаться после обновлений, пока вы работаете' -Rec `
+    -Desc 'Windows не перезагрузит ПК сама, если в системе есть вошедший пользователь. Перезагрузку выберете вы.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 1 $null))
+
+Add-Tweak -Id 'transparency' -Cat $C -Name 'Отключить прозрачность (Mica/акрил)' -Explorer -Level 2 `
+    -Desc 'Меньше нагрузки на видеокарту на слабых ПК. Интерфейс выглядит плотнее.' `
+    -Items @((R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 0 1))
+
+Add-Tweak -Id 'lastaccess' -Cat $C -Name 'NTFS: не обновлять время последнего доступа к файлам' -Level 2 `
+    -Desc 'Чтение файлов не превращается в запись. Чуть быстрее на папках с множеством файлов. Резервным копировщикам это поле обычно не нужно.' `
+    -Check { ((Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'NtfsDisableLastAccessUpdate') -band 1) -eq 1 } `
+    -On { fsutil behavior set disablelastaccess 1 | Out-Null } `
+    -Off { fsutil behavior set disablelastaccess 2 | Out-Null }
+
+Add-Tweak -Id 'ntfs8dot3' -Cat $C -Name 'NTFS: не создавать короткие 8.3-имена файлов' -Risk 'Средний' -Level 3 -Reboot `
+    -Desc 'Ускоряет создание файлов в огромных папках. Очень старые установщики могут их требовать. Существующие короткие имена не удаляются.' `
+    -Check { (Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'NtfsDisable8dot3NameCreation') -eq 1 } `
+    -On { fsutil behavior set disable8dot3 1 | Out-Null } `
+    -Off { fsutil behavior set disable8dot3 2 | Out-Null }
+
+Add-Tweak -Id 'memcomp' -Cat $C -Name 'Отключить сжатие памяти (Memory Compression)' -Risk 'Средний' -Reboot `
+    -Desc 'Только для ПК с 16 ГБ ОЗУ и больше: меньше работы процессора. При малом объёме ОЗУ даёт обратный эффект. Эффект спорный, проверяйте на практике.' `
+    -Check { -not (Get-MMAgent).MemoryCompression } `
+    -On { Disable-MMAgent -MemoryCompression } `
+    -Off { Enable-MMAgent -MemoryCompression }
+
+Add-Tweak -Id 'defcpu' -Cat $C -Name 'Defender: ограничить нагрузку на ЦП при сканировании (20%)' -Level 2 `
+    -Desc 'Защита в реальном времени остаётся включённой. Только плановые сканирования идут в низком приоритете и не нагружают ЦП.' `
+    -Check { $p = Get-MpPreference; ($p.ScanAvgCPULoadFactor -le 20) -and $p.EnableLowCpuPriority } `
+    -On { Set-MpPreference -ScanAvgCPULoadFactor 20 -EnableLowCpuPriority $true } `
+    -Off { Set-MpPreference -ScanAvgCPULoadFactor 50 -EnableLowCpuPriority $false }
+
+Add-Tweak -Id 'fastshutdown' -Cat $C -Name 'Быстрее закрывать зависшие программы при выключении' -Risk 'Средний' -Level 3 `
+    -Desc 'Ожидание зависшей программы 5 с вместо 20 с, реакция на «не отвечает» 3 с вместо 5 с. Несохранённое в зависшей программе может потеряться.' `
+    -Items @(
+        (R1 'HKCU:\Control Panel\Desktop' 'WaitToKillAppTimeout' '5000' '20000' 'String'),
+        (R1 'HKCU:\Control Panel\Desktop' 'HungAppTimeout' '3000' '5000' 'String'))
+
+Add-Tweak -Id 'usbsuspend' -Cat $C -Name 'Питание: не усыплять USB-устройства (от сети)' -Risk 'Только ПК' -Level 3 `
+    -Desc 'Мышь, клавиатура и аудио не «засыпают». Применяется к текущей схеме питания, при питании от сети.' `
+    -Check { (Get-PowerAC '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226') -eq 0 } `
+    -On { Set-PowerAC '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 0 } `
+    -Off { Set-PowerAC '2a737441-1930-4402-8d77-b2bebba308a3' '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 1 }
+
+Add-Tweak -Id 'aspm' -Cat $C -Name 'Питание: отключить энергосбережение PCIe (от сети)' -Risk 'Только ПК' -Level 3 `
+    -Desc 'Видеокарта и SSD не переходят в экономичные состояния шины PCI Express. Чуть ниже задержки, чуть выше потребление.' `
+    -Check { (Get-PowerAC '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5') -eq 0 } `
+    -On { Set-PowerAC '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 0 } `
+    -Off { Set-PowerAC '501a4d13-42af-4429-9fd1-a8218c268e20' 'ee12f906-d277-404b-b6da-e5fa1a576df5' 1 }
+
+Add-Tweak -Id 'onedrive' -Cat $C -Name 'Отключить OneDrive (политика)' -Risk 'Средний' `
+    -Desc 'Блокирует синхронизацию OneDrive. Не включайте, если пользуетесь OneDrive.' `
+    -Items @((R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive' 'DisableFileSyncNGSC' 1 $null))
+
+# ----- Игры и задержки -----
+$C = 'Игры и задержки'
+Add-Tweak -Id 'gamemode' -Cat $C -Name 'Включить «Игровой режим» Windows' -Level 2 `
+    -Desc 'Игре даётся приоритет, Windows Update не ставит драйверы и не просит перезагрузку во время игры. Это рекомендация Microsoft.' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\GameBar' 'AutoGameModeEnabled' 1 0),
+        (R1 'HKCU:\Software\Microsoft\GameBar' 'AllowAutoGameMode' 1 0))
+
+Add-Tweak -Id 'gamedvr' -Cat $C -Name 'Отключить фоновую запись игр (Game DVR)' -Level 2 `
+    -Desc 'Не работает скрытый буфер записи видео в фоне: освобождает видеокодер и диск. Скриншоты и запись по кнопке в Game Bar перестанут работать.' `
+    -Items @(
+        (R1 'HKCU:\System\GameConfigStore' 'GameDVR_Enabled' 0 1),
+        (R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 0 1),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 0 $null))
+
+Add-Tweak -Id 'gamebar' -Cat $C -Name 'Отключить оверлей Xbox Game Bar (Win+G)' -Level 2 `
+    -Desc 'Не подгружается оверлей и меньше конфликтов с оверлеями Steam, Discord и видеодрайвера. Игровой режим не затрагивается.' `
+    -Items @(
+        (R1 'HKCU:\Software\Microsoft\GameBar' 'UseNexusForGameBarEnabled' 0 1),
+        (R1 'HKCU:\Software\Microsoft\GameBar' 'ShowStartupPanel' 0 1))
+
+Add-Tweak -Id 'hags' -Cat $C -Name 'Планирование GPU с аппаратным ускорением (HAGS)' -Risk 'Средний' -Reboot `
+    -Desc 'Полезно на современных видеокартах (RTX 30/40/50, RX 6000/7000/9000) с новыми драйверами. На старых (GTX 10/16, RX 5000) может давать микрофризы. Возврат = значение по умолчанию.' `
+    -Items @((R1 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' 'HwSchMode' 2 $null))
+
+Add-Tweak -Id 'sysresp' -Cat $C -Name 'MMCSS: резерв ЦП для фона 10% вместо 20%' -Level 2 -Reboot `
+    -Desc 'Документированное значение Microsoft. Игре и мультимедиа достаётся больше процессора. Меньше 10 Windows всё равно не принимает.' `
+    -Items @((R1 $sysProf 'SystemResponsiveness' 10 20))
+
+Add-Tweak -Id 'gamesprof' -Cat $C -Name 'MMCSS: профиль «Games» с высоким приоритетом' -Level 3 -Reboot `
+    -Desc 'Приоритет задач 6 и категория планирования High для игр, использующих MMCSS. Эффект зависит от игры, не универсален.' `
+    -Items @(
+        (R1 ($sysProf + '\Tasks\Games') 'Priority' 6 2),
+        (R1 ($sysProf + '\Tasks\Games') 'Scheduling Category' 'High' 'Medium' 'String'))
+
+Add-Tweak -Id 'nettrottle' -Cat $C -Name 'Отключить сетевое «дросселирование» мультимедиа' -Risk 'Спорно' -Level 3 -Reboot `
+    -Desc 'NetworkThrottlingIndex = отключено. Старая рекомендация Microsoft, на Windows 11 доказанного эффекта на пинг нет. Безвредно, но не чудо.' `
+    -Items @((R1 $sysProf 'NetworkThrottlingIndex' -1 10))
+
+Add-Tweak -Id 'timerres' -Cat $C -Name 'Точный системный таймер для игр (Windows 11)' -Risk 'Спорно' -Level 3 -Reboot `
+    -Desc 'GlobalTimerResolutionRequests = 1: запрос точного таймера действует глобально, как в Windows 10. Может убрать микрофризы, на ноутбуках повышает расход батареи.' `
+    -Items @((R1 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' 'GlobalTimerResolutionRequests' 1 $null))
+
+Add-Tweak -Id 'powerthrottle' -Cat $C -Name 'Отключить Power Throttling' -Risk 'Только ПК' -Level 3 -Reboot `
+    -Desc 'Windows не урезает ресурсы фоновым процессам для экономии энергии. Для настольных ПК; на ноутбуке сократит время от батареи.' `
+    -Items @((R1 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling' 'PowerThrottlingOff' 1 $null))
+
+$nagleItems = @()
+$ifRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces'
+if (Test-Path -LiteralPath $ifRoot) {
+    foreach ($k in (Get-ChildItem -LiteralPath $ifRoot -ErrorAction SilentlyContinue)) {
+        $kp = $ifRoot + '\' + $k.PSChildName
+        $nagleItems += , (R1 $kp 'TcpAckFrequency' 1 $null)
+        $nagleItems += , (R1 $kp 'TCPNoDelay' 1 $null)
+    }
+}
+if ($nagleItems.Count -gt 0) {
+    Add-Tweak -Id 'nagle' -Cat $C -Name 'Отключить алгоритм Нейгла и отложенные ACK (TCP)' -Risk 'Спорно' -Level 3 -Reboot `
+        -Desc 'Мгновенная отправка мелких TCP-пакетов. Помогает SSH, RDP, части MMO. Игры на UDP это не затрагивает. Применяется ко всем сетевым интерфейсам.' `
+        -Items $nagleItems
+}
+
+Add-Tweak -Id 'hvci' -Cat $C -Name 'Отключить Целостность памяти (HVCI / Memory Integrity)' -Risk 'ВЫСОКИЙ' -Reboot `
+    -Desc 'Может дать прирост FPS на процессорно-зависимых играх (единицы процентов, в отдельных случаях больше). СНИЖАЕТ ЗАЩИТУ ядра Windows. Valorant (Vanguard) не запустится. Windows может включить функцию снова после обновления. Включайте только осознанно.' `
+    -Items @((R1 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 0 1))
+
+# ----- Приватность (дополнительно) -----
+$C = 'Приватность'
+Add-Tweak -Id 'activity' -Cat $C -Name 'Отключить журнал действий (Activity History)' -Rec `
+    -Desc 'Windows не собирает и не отправляет историю ваших действий и открытых файлов.' `
+    -Items @(
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'EnableActivityFeed' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'PublishUserActivities' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\System' 'UploadUserActivities' 0 $null))
+
+Add-Tweak -Id 'trackprogs' -Cat $C -Name 'Не отслеживать запуски программ для меню Пуск' -Explorer -Level 2 `
+    -Desc 'Пуск не запоминает, какие приложения вы чаще всего запускаете.' `
+    -Items @((R1 $adv 'Start_TrackProgs' 0 1))
+
+Add-Tweak -Id 'clicktodo' -Cat $C -Name 'Отключить Click to Do (ИИ-анализ экрана)' -Level 2 -Reboot `
+    -Desc 'Политика DisableClickToDo для пользователя и компьютера.' `
+    -Items @(
+        (R1 'HKCU:\Software\Policies\Microsoft\Windows\WindowsAI' 'DisableClickToDo' 1 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableClickToDo' 1 $null))
+
+Add-Tweak -Id 'recallblock' -Cat $C -Name 'Сделать Recall недоступным (AllowRecallEnablement = 0)' -Level 3 -Reboot `
+    -Desc 'После перезагрузки Recall удаляется из системы вместе с имеющимися снимками. Дополняет настройку «Запретить ИИ-анализ данных».' `
+    -Items @((R1 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'AllowRecallEnablement' 0 $null))
+
+Add-Tweak -Id 'edgeads' -Cat $C -Name 'Edge: убрать рекламу, рекомендации и сбор данных' -Level 2 `
+    -Desc 'Политики Edge: без рекомендаций, помощника по покупкам, отчётов о персонализации и телеметрии. В Edge появится надпись «управляется организацией».' `
+    -Items @(
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'ShowRecommendationsEnabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'EdgeShoppingAssistantEnabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'PersonalizationReportingEnabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'MetricsReportingEnabled' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'UserFeedbackAllowed' 0 $null),
+        (R1 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' 'DefaultBrowserSettingsCampaignEnabled' 0 $null))
+
+Add-Tweak -Id 'spotlight' -Cat $C -Name 'Отключить Windows Spotlight и подсказки на экране блокировки' -Level 2 `
+    -Desc 'Без «интересных фактов», рекламы на экране блокировки и предложений Spotlight на рабочем столе.' `
+    -Items @(
+        (R1 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent' 'DisableWindowsSpotlightFeatures' 1 $null),
+        (R1 'HKCU:\Software\Policies\Microsoft\Windows\CloudContent' 'DisableSpotlightCollectionOnDesktop' 1 $null),
+        (R1 $cdm 'RotatingLockScreenEnabled' 0 $null),
+        (R1 $cdm 'RotatingLockScreenOverlayEnabled' 0 $null))
+
+Add-Tweak -Id 'searchhl' -Cat $C -Name 'Отключить «Основные моменты поиска»' -Explorer -Level 2 `
+    -Desc 'В поле поиска нет картинок дня и новостных блоков.' `
+    -Items @((R1 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings' 'IsDynamicSearchBoxEnabled' 0 1))
+
+# ----- Службы и задачи -----
+$C = 'Службы и задачи'
+$telTasks = @(
+    '\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser',
+    '\Microsoft\Windows\Application Experience\ProgramDataUpdater',
+    '\Microsoft\Windows\Application Experience\StartupAppTask',
+    '\Microsoft\Windows\Application Experience\PcaPatchDbTask',
+    '\Microsoft\Windows\Customer Experience Improvement Program\Consolidator',
+    '\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip',
+    '\Microsoft\Windows\Customer Experience Improvement Program\KernelCeipTask',
+    '\Microsoft\Windows\Feedback\Siuf\DmClient',
+    '\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload',
+    '\Microsoft\Windows\Windows Error Reporting\QueueReporting',
+    '\Microsoft\Windows\Autochk\Proxy')
+Add-Tweak -Id 'teltasks' -Cat $C -Name 'Отключить задачи телеметрии в Планировщике' -Level 2 -Tasks $telTasks `
+    -Desc 'Compatibility Appraiser (CompatTelRunner), CEIP, отчёты об ошибках, опросы. Убирает периодическую нагрузку на диск и ЦП. Крупные обновления Windows могут включить их снова, тогда повторите.'
+
+$svcList = @(
+    @('MapsBroker', 'Диспетчер скачанных карт', 4, 'Нужна только приложению «Карты». Запускается при загрузке системы.', 'Низкий', 2),
+    @('Fax', 'Факс', 4, 'Факс-модем есть почти ни у кого.', 'Низкий', 2),
+    @('AJRouter', 'Маршрутизатор AllJoyn', 4, 'Протокол умного дома AllJoyn, почти не используется.', 'Низкий', 2),
+    @('WMPNetworkSvc', 'Общий доступ к проигрывателю Windows Media', 4, 'Раздача медиатеки по сети (DLNA). Если не пользуетесь, не нужна.', 'Низкий', 2),
+    @('wisvc', 'Служба Windows Insider', 4, 'Нужна только участникам программы предварительной оценки.', 'Низкий', 2),
+    @('RemoteRegistry', 'Удалённый реестр', 4, 'Позволяет менять реестр по сети. По умолчанию уже выключена, лучше оставить выключенной.', 'Низкий', 3),
+    @('LanmanServer', 'Сервер (общий доступ к файлам и принтерам)', 4, 'Отключите, если не раздаёте папки и принтеры другим ПК в сети. Уменьшает «поверхность атаки».', 'Средний', 0),
+    @('Spooler', 'Диспетчер печати', 4, 'Отключите, только если вообще не печатаете (в том числе «Печать в PDF»). Иначе печать перестанет работать.', 'Средний', 0),
+    @('SysMain', 'SysMain (Superfetch)', 4, 'НЕ рекомендуется на SSD и ПК с достаточным ОЗУ: на SSD пользы нет, но вреда тоже мало. Имеет смысл только на старом HDD.', 'Спорно', 0),
+    @('WSearch', 'Windows Search (индексирование)', 4, 'Освобождает диск и ЦП, но поиск файлов станет заметно медленнее.', 'Спорно', 0)
+)
+foreach ($sv in $svcList) {
+    if (Test-Path -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $sv[0])) {
+        Add-Tweak -Id ('svc_' + $sv[0]) -Cat $C -Name ('Служба: ' + $sv[1] + ' (' + $sv[0] + ') = отключена') -Risk $sv[4] -Level $sv[5] -Svc $sv[0] -SvcTarget $sv[2] -Desc $sv[3]
+    }
+}
+
+# ----- Профили: какие настройки отмечать (0 = только вручную) -----
+$LevelMap = @{
+    'power' = 2; 'vfx' = 2; 'mouse' = 0; 'jpeg' = 0
+    'diagtrack' = 3; 'recall' = 3; 'wer' = 3; 'inking' = 3
+    'hiber' = 0; 'location' = 0
+}
+foreach ($t in $script:Tweaks) {
+    if ($LevelMap.ContainsKey($t.Id)) { $t.Level = $LevelMap[$t.Id] }
+}
+
+# ==========================================================================
+#  ОЧИСТКА
+# ==========================================================================
+$L = $env:LOCALAPPDATA
+$CleanTargets = @(
+    @{ Id = 'tmpuser'; Name = 'Временные файлы пользователя'; Desc = 'Папка %TEMP%'; Checked = $true; Paths = @($env:TEMP) },
+    @{ Id = 'tmpwin'; Name = 'Временные файлы Windows'; Desc = 'C:\Windows\Temp'; Checked = $true; Paths = @((Join-Path $env:windir 'Temp')) },
+    @{ Id = 'wu'; Type = 'WU'; Name = 'Кэш центра обновлений'; Desc = 'Скачанные установочные файлы обновлений (SoftwareDistribution\Download)'; Checked = $true; Paths = @((Join-Path $env:windir 'SoftwareDistribution\Download')) },
+    @{ Id = 'do'; Name = 'Кэш оптимизации доставки'; Desc = 'Кэш Delivery Optimization'; Checked = $true; Paths = @((Join-Path $env:windir 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache')) },
+    @{ Id = 'shader'; Name = 'Кэш шейдеров (DirectX, NVIDIA, AMD)'; Desc = 'Пересоздаётся автоматически, первый запуск игр может быть чуть дольше'; Checked = $true; Paths = @("$L\D3DSCache", "$L\NVIDIA\DXCache", "$L\NVIDIA\GLCache", "$L\AMD\DxCache", "$L\AMD\GLCache") },
+    @{ Id = 'thumb'; Name = 'Кэш эскизов'; Desc = 'thumbcache_*.db и iconcache_*.db (часть файлов занята Проводником и будет пропущена)'; Checked = $true; Paths = @("$L\Microsoft\Windows\Explorer\thumbcache_*.db", "$L\Microsoft\Windows\Explorer\iconcache_*.db") },
+    @{ Id = 'inet'; Name = 'Кэш интернет-файлов (INetCache)'; Desc = 'Кэш встроенных браузерных компонентов Windows'; Checked = $true; Paths = @("$L\Microsoft\Windows\INetCache") },
+    @{ Id = 'store'; Name = 'Кэш Microsoft Store'; Desc = 'То же, что делает wsreset'; Checked = $true; Paths = @("$L\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalCache") },
+    @{ Id = 'winlogs'; Name = 'Служебные журналы Windows (CBS, DISM, обновления)'; Desc = 'Только текстовые и ETL-журналы. На работу системы не влияют'; Checked = $true; Paths = @((Join-Path $env:windir 'Logs\CBS'), (Join-Path $env:windir 'Logs\DISM'), (Join-Path $env:windir 'Logs\WindowsUpdate'), (Join-Path $env:ProgramData 'USOShared\Logs')) },
+    @{ Id = 'appcache'; Name = 'Кэши программ (Discord, Slack, VS Code, Spotify, Steam, Epic)'; Desc = 'Закройте эти программы перед очисткой. Входы в аккаунты и настройки не затрагиваются'; Checked = $true; Paths = @("$env:APPDATA\discord\Cache", "$env:APPDATA\discord\Code Cache", "$env:APPDATA\discord\GPUCache", "$env:APPDATA\Slack\Cache", "$env:APPDATA\Slack\Code Cache", "$env:APPDATA\Slack\GPUCache", "$env:APPDATA\Code\Cache", "$env:APPDATA\Code\CachedData", "$env:APPDATA\Code\Code Cache", "$env:APPDATA\Code\GPUCache", "$L\Spotify\Storage", "$L\Steam\htmlcache", "$L\EpicGamesLauncher\Saved\webcache*") },
+    @{ Id = 'devcache'; Name = 'Кэши разработчика (npm, pip, NuGet)'; Desc = 'Пакеты скачаются заново при следующей сборке'; Checked = $false; Paths = @("$L\npm-cache", "$L\pip\Cache", "$L\NuGet\v3-cache") },
+    @{ Id = 'wer'; Name = 'Отчёты об ошибках Windows'; Desc = 'ProgramData\Microsoft\Windows\WER'; Checked = $true; Paths = @((Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportArchive'), (Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportQueue'), (Join-Path $env:ProgramData 'Microsoft\Windows\WER\Temp')) },
+    @{ Id = 'dumps'; Name = 'Дампы памяти и сбоев'; Desc = 'CrashDumps, Minidump, MEMORY.DMP'; Checked = $true; Paths = @("$L\CrashDumps", (Join-Path $env:windir 'Minidump'), (Join-Path $env:windir 'MEMORY.DMP'), (Join-Path $env:windir 'LiveKernelReports')) },
+    @{ Id = 'chrome'; Name = 'Кэш Google Chrome'; Desc = 'Закройте браузер перед очисткой. Пароли и закладки не затрагиваются'; Checked = $true; Paths = @("$L\Google\Chrome\User Data\*\Cache", "$L\Google\Chrome\User Data\*\Code Cache", "$L\Google\Chrome\User Data\*\GPUCache") },
+    @{ Id = 'edge'; Name = 'Кэш Microsoft Edge'; Desc = 'Закройте браузер перед очисткой'; Checked = $true; Paths = @("$L\Microsoft\Edge\User Data\*\Cache", "$L\Microsoft\Edge\User Data\*\Code Cache", "$L\Microsoft\Edge\User Data\*\GPUCache") },
+    @{ Id = 'brave'; Name = 'Кэш Brave'; Desc = 'Закройте браузер перед очисткой'; Checked = $true; Paths = @("$L\BraveSoftware\Brave-Browser\User Data\*\Cache", "$L\BraveSoftware\Brave-Browser\User Data\*\Code Cache", "$L\BraveSoftware\Brave-Browser\User Data\*\GPUCache") },
+    @{ Id = 'firefox'; Name = 'Кэш Firefox'; Desc = 'Закройте браузер перед очисткой'; Checked = $true; Paths = @("$L\Mozilla\Firefox\Profiles\*\cache2") },
+    @{ Id = 'recycle'; Type = 'Recycle'; Name = 'Корзина'; Desc = 'Все файлы в корзине будут удалены безвозвратно'; Checked = $true; Paths = @() },
+    @{ Id = 'recent'; Name = 'Список недавних документов'; Desc = 'Папка Recent (приватность)'; Checked = $false; Paths = @((Join-Path $env:APPDATA 'Microsoft\Windows\Recent')) },
+    @{ Id = 'events'; Type = 'Events'; Name = 'Журналы событий Windows'; Desc = 'Удалит историю для диагностики. Обычно не нужно'; Checked = $false; Paths = @() },
+    @{ Id = 'winold'; Type = 'WinOld'; Name = 'Windows.old и файлы обновления ($WINDOWS.~BT, $WINDOWS.~WS)'; Desc = 'НЕОБРАТИМО: откат к прежней версии Windows станет невозможен'; Checked = $false; Paths = @((Join-Path $env:SystemDrive 'Windows.old'), (Join-Path $env:SystemDrive '$WINDOWS.~BT'), (Join-Path $env:SystemDrive '$WINDOWS.~WS')) }
+)
+
+function Get-Targets($paths) {
+    foreach ($p in $paths) {
+        if ($p -notmatch '^[A-Za-z]:\\') { continue }   # защита от пустых переменных окружения
+        Get-Item -Path $p -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-DirSize([string]$root) {
+    $sum = [long]0
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        if ($script:Sync.Cancel) { break }
+        $dir = $stack.Pop()
+        try {
+            $di = New-Object System.IO.DirectoryInfo($dir)
+            foreach ($f in $di.GetFiles()) { $sum += $f.Length }
+            foreach ($d in $di.GetDirectories()) {
+                if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $stack.Push($d.FullName)
+            }
+        } catch {}
+    }
+    return $sum
+}
+
+# безопасное удаление содержимого: ссылки (junction/symlink) удаляются сами, без захода внутрь
+function Remove-TreeSafe([string]$path, [bool]$removeSelf) {
+    if ($script:Sync.Cancel) { return }
+    try {
+        $di = New-Object System.IO.DirectoryInfo($path)
+        foreach ($f in $di.GetFiles()) {
+            try { $f.Attributes = [System.IO.FileAttributes]::Normal; $f.Delete() } catch {}
+        }
+        foreach ($d in $di.GetDirectories()) {
+            if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                try { $d.Delete() } catch {}
+            } else {
+                Remove-TreeSafe $d.FullName $true
+            }
+        }
+        if ($removeSelf) { try { $di.Delete() } catch {} }
+    } catch {}
+}
+
+function Get-ItemSize($item) {
+    if ($item.PSIsContainer) { return (Get-DirSize $item.FullName) }
+    return [long]$item.Length
+}
+function Get-CleanSize($t) {
+    $sum = [long]0
+    switch ($t.Type) {
+        'Recycle' {
+            $rb = Join-Path $env:SystemDrive '$Recycle.Bin'
+            if (Test-Path -LiteralPath $rb) { $sum = Get-DirSize $rb }
+        }
+        'Events' {
+            $d = Join-Path $env:windir 'System32\winevt\Logs'
+            $m = Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
+            $sum = [long]$m.Sum
+        }
+        default {
+            foreach ($i in (Get-Targets $t.Paths)) { $sum += (Get-ItemSize $i) }
+        }
+    }
+    return $sum
+}
+
+function Clear-Target($t) {
+    switch ($t.Type) {
+        'Recycle' { Clear-RecycleBin -Force -ErrorAction SilentlyContinue }
+        'Events' {
+            foreach ($log in (wevtutil el)) { wevtutil cl "$log" 2>$null }
+        }
+        'WinOld' {
+            foreach ($p in $t.Paths) {
+                if (Test-Path -LiteralPath $p) {
+                    takeown /F "$p" /R /A /D Y | Out-Null
+                    icacls "$p" /grant '*S-1-5-32-544:F' /T /C /Q | Out-Null
+                    cmd.exe /c ('rd /s /q "' + $p + '"') 2>$null | Out-Null
+                }
+            }
+        }
+        'WU' {
+            $running = @()
+            foreach ($s in 'wuauserv', 'bits') {
+                $sv = Get-Service -Name $s -ErrorAction SilentlyContinue
+                if ($sv -and $sv.Status -eq 'Running') { $running += $s; Stop-Service -Name $s -Force -ErrorAction SilentlyContinue }
+            }
+            foreach ($i in (Get-Targets $t.Paths)) {
+                if ($i.PSIsContainer) { Remove-TreeSafe $i.FullName $false }
+            }
+            foreach ($s in $running) { Start-Service -Name $s -ErrorAction SilentlyContinue }
+        }
+        default {
+            foreach ($i in (Get-Targets $t.Paths)) {
+                if ($i.PSIsContainer) {
+                    Remove-TreeSafe $i.FullName $false
+                } else {
+                    try { $i.Attributes = [System.IO.FileAttributes]::Normal; $i.Delete() } catch {}
+                }
+            }
+        }
+    }
+}
+
+# ==========================================================================
+#  УДАЛЕНИЕ ПРИЛОЖЕНИЙ
+# ==========================================================================
+$AppList = @(
+    @('Microsoft.WindowsCamera', 'Камера'),
+    @('Microsoft.Windows.DevHome', 'Dev Home'),
+    @('Microsoft.WindowsFeedbackHub', 'Центр отзывов'),
+    @('Microsoft.Copilot', 'Copilot'),
+    @('Microsoft.MicrosoftOfficeHub', 'Microsoft 365 (Office hub / Copilot)'),
+    @('Microsoft.BingSearch', 'Bing Search'),
+    @('Clipchamp.Clipchamp', 'Clipchamp'),
+    @('Microsoft.BingNews', 'Новости (Microsoft News)'),
+    @('Microsoft.BingWeather', 'Погода (MSN)'),
+    @('MSTeams', 'Microsoft Teams'),
+    @('MicrosoftTeams', 'Microsoft Teams (чат, старый)'),
+    @('Microsoft.Todos', 'Microsoft To Do'),
+    @('Microsoft.OutlookForWindows', 'Outlook (новый)'),
+    @('Microsoft.PowerAutomateDesktop', 'Power Automate'),
+    @('MicrosoftCorporationII.QuickAssist', 'Быстрая помощь (Quick Assist)'),
+    @('Microsoft.MicrosoftSolitaireCollection', 'Solitaire Collection'),
+    @('Microsoft.WindowsSoundRecorder', 'Запись голоса'),
+    @('Microsoft.MicrosoftStickyNotes', 'Sticky Notes'),
+    @('Microsoft.GetHelp', 'Техническая поддержка (Get Help)'),
+    @('Microsoft.Getstarted', 'Советы (Tips)'),
+    @('Microsoft.WindowsMaps', 'Карты'),
+    @('Microsoft.YourPhone', 'Связь с телефоном (Phone Link)'),
+    @('Microsoft.ZuneVideo', 'Кино и ТВ'),
+    @('Microsoft.People', 'Люди'),
+    @('Microsoft.549981C3F5F10', 'Cortana'),
+    @('MicrosoftWindows.Client.WebExperience', 'Windows Web Experience Pack (Виджеты)')
+)
+
+function Get-InstalledAppNames {
+    try { return @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name -Unique) }
+    catch { return @() }
+}
+
+function Remove-AppByName([string]$name) {
+    Get-AppxPackage -AllUsers -Name $name -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction SilentlyContinue
+    }
+    Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $name } | ForEach-Object {
+        Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
+# ==========================================================================
+#  АВТОЗАГРУЗКА
+# ==========================================================================
+function Get-StartupEntries {
+    $list = @()
+    $skip = 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider'
+    $runKeys = @(
+        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Appr = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'; Src = 'Реестр (пользователь)' },
+        @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'; Appr = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'; Src = 'Реестр (все пользователи)' },
+        @{ Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; Appr = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32'; Src = 'Реестр (32-бит)' }
+    )
+    foreach ($k in $runKeys) {
+        if (-not (Test-Path -LiteralPath $k.Path)) { continue }
+        $props = Get-ItemProperty -LiteralPath $k.Path
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.MemberType -ne 'NoteProperty' -or $skip -contains $p.Name) { continue }
+            $b = Get-Reg $k.Appr $p.Name
+            $en = (-not $b) -or (($b[0] % 2) -eq 0)
+            $list += [pscustomobject]@{ Name = $p.Name; Cmd = [string]$p.Value; Src = $k.Src; Appr = $k.Appr; Key = $p.Name; Enabled = $en }
+        }
+    }
+    $folders = @(
+        @{ Path = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'); Appr = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; Src = 'Папка автозагрузки (пользователь)' },
+        @{ Path = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp'); Appr = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; Src = 'Папка автозагрузки (все)' }
+    )
+    foreach ($f in $folders) {
+        if (-not (Test-Path -LiteralPath $f.Path)) { continue }
+        foreach ($file in (Get-ChildItem -LiteralPath $f.Path -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' })) {
+            $b = Get-Reg $f.Appr $file.Name
+            $en = (-not $b) -or (($b[0] % 2) -eq 0)
+            $list += [pscustomobject]@{ Name = $file.Name; Cmd = $file.FullName; Src = $f.Src; Appr = $f.Appr; Key = $file.Name; Enabled = $en }
+        }
+    }
+    return $list
+}
+
+function Set-StartupState($entry, [bool]$enable) {
+    if ($enable) { $bytes = [byte[]](2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) }
+    else         { $bytes = [byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) }
+    Set-Reg $entry.Appr $entry.Key $bytes 'Binary'
+}
+
+# ==========================================================================
+#  ГРАФИЧЕСКИЙ ИНТЕРФЕЙС
+# ==========================================================================
+$script:Themes = @{
+    light = @{
+        Accent = [System.Drawing.Color]::FromArgb(14, 165, 140); AccentHover = [System.Drawing.Color]::FromArgb(10, 138, 117); AccentDown = [System.Drawing.Color]::FromArgb(8, 112, 95); AccentFore = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        Back = [System.Drawing.Color]::FromArgb(244, 247, 251); Card = [System.Drawing.Color]::FromArgb(255, 255, 255); Line = [System.Drawing.Color]::FromArgb(226, 232, 240); Text = [System.Drawing.Color]::FromArgb(23, 33, 45)
+        Muted = [System.Drawing.Color]::FromArgb(100, 116, 139); Ok = [System.Drawing.Color]::FromArgb(22, 163, 74); Warn = [System.Drawing.Color]::FromArgb(217, 119, 6); Bad = [System.Drawing.Color]::FromArgb(220, 38, 38)
+        SwitchOff = [System.Drawing.Color]::FromArgb(188, 198, 214); Track = [System.Drawing.Color]::FromArgb(232, 237, 244); LogBack = [System.Drawing.Color]::FromArgb(250, 252, 254); Input = [System.Drawing.Color]::FromArgb(255, 255, 255)
+        SideBack = [System.Drawing.Color]::FromArgb(255, 255, 255); SideSel = [System.Drawing.Color]::FromArgb(221, 246, 239); SideHover = [System.Drawing.Color]::FromArgb(240, 244, 249); SideFore = [System.Drawing.Color]::FromArgb(71, 85, 105)
+        BtnBack = [System.Drawing.Color]::FromArgb(255, 255, 255); BtnHover = [System.Drawing.Color]::FromArgb(238, 243, 249); BtnDown = [System.Drawing.Color]::FromArgb(226, 234, 244); DangerFore = [System.Drawing.Color]::FromArgb(220, 38, 38)
+        DangerBorder = [System.Drawing.Color]::FromArgb(244, 180, 180); DangerHover = [System.Drawing.Color]::FromArgb(254, 242, 242); DangerDown = [System.Drawing.Color]::FromArgb(254, 226, 226); Sel = [System.Drawing.Color]::FromArgb(221, 246, 239)
+        HeaderBack = [System.Drawing.Color]::FromArgb(246, 249, 252); BoxBorder = [System.Drawing.Color]::FromArgb(148, 163, 184); HeroA = [System.Drawing.Color]::FromArgb(217, 243, 236); HeroB = [System.Drawing.Color]::FromArgb(255, 255, 255)
+    }
+    dark = @{
+        Accent = [System.Drawing.Color]::FromArgb(41, 211, 176); AccentHover = [System.Drawing.Color]::FromArgb(72, 224, 192); AccentDown = [System.Drawing.Color]::FromArgb(28, 170, 141); AccentFore = [System.Drawing.Color]::FromArgb(6, 36, 31)
+        Back = [System.Drawing.Color]::FromArgb(12, 16, 22); Card = [System.Drawing.Color]::FromArgb(17, 23, 32); Line = [System.Drawing.Color]::FromArgb(32, 43, 56); Text = [System.Drawing.Color]::FromArgb(234, 240, 247)
+        Muted = [System.Drawing.Color]::FromArgb(143, 158, 175); Ok = [System.Drawing.Color]::FromArgb(52, 211, 153); Warn = [System.Drawing.Color]::FromArgb(245, 181, 68); Bad = [System.Drawing.Color]::FromArgb(241, 110, 120)
+        SwitchOff = [System.Drawing.Color]::FromArgb(58, 70, 88); Track = [System.Drawing.Color]::FromArgb(38, 51, 66); LogBack = [System.Drawing.Color]::FromArgb(8, 11, 15); Input = [System.Drawing.Color]::FromArgb(13, 18, 25)
+        SideBack = [System.Drawing.Color]::FromArgb(10, 13, 18); SideSel = [System.Drawing.Color]::FromArgb(18, 49, 43); SideHover = [System.Drawing.Color]::FromArgb(23, 33, 43); SideFore = [System.Drawing.Color]::FromArgb(143, 158, 175)
+        BtnBack = [System.Drawing.Color]::FromArgb(21, 30, 41); BtnHover = [System.Drawing.Color]::FromArgb(32, 43, 56); BtnDown = [System.Drawing.Color]::FromArgb(38, 51, 66); DangerFore = [System.Drawing.Color]::FromArgb(241, 110, 120)
+        DangerBorder = [System.Drawing.Color]::FromArgb(106, 68, 69); DangerHover = [System.Drawing.Color]::FromArgb(58, 32, 39); DangerDown = [System.Drawing.Color]::FromArgb(75, 37, 45); Sel = [System.Drawing.Color]::FromArgb(18, 49, 43)
+        HeaderBack = [System.Drawing.Color]::FromArgb(13, 18, 25); BoxBorder = [System.Drawing.Color]::FromArgb(74, 88, 108); HeroA = [System.Drawing.Color]::FromArgb(18, 49, 43); HeroB = [System.Drawing.Color]::FromArgb(17, 23, 32)
+    }
+}
+# тема при запуске: сохранённая в настройках, иначе тёмная
+$script:ThemeName = 'dark'
+try {
+    $sf0 = Join-Path $script:LogDir 'settings.txt'
+    if (Test-Path -LiteralPath $sf0) {
+        foreach ($l0 in (Get-Content -LiteralPath $sf0)) {
+            $kv0 = $l0 -split '=', 2
+            if ($kv0.Count -eq 2 -and $kv0[0].Trim() -eq 'theme' -and $script:Themes.ContainsKey($kv0[1].Trim())) { $script:ThemeName = $kv0[1].Trim() }
+        }
+    }
+} catch {}
+$script:Pal = @{}
+foreach ($k in $script:Themes[$script:ThemeName].Keys) { $script:Pal[$k] = $script:Themes[$script:ThemeName][$k] }
+
+# ==========================================================================
+#  ЭФФЕКТЫ: плавные анимации, переходы и звуки
+# ==========================================================================
+$script:FxAnim = $true
+$script:FxSound = $true
+$script:UiReady = $false
+$script:AnimBtns = New-Object System.Collections.ArrayList
+$script:Cards = New-Object System.Collections.ArrayList
+$script:Meters = New-Object System.Collections.ArrayList
+$script:HeroAcc = 0.0
+$script:Switches = New-Object System.Collections.ArrayList
+$script:Fade = $null
+$script:MenuHov = $null
+$script:MenuSel = $null
+$script:MenuHoverIdx = -1
+
+function Blend-Color($a, $b, [double]$t) {
+    if ($t -le 0.0) { return $a }
+    if ($t -ge 1.0) { return $b }
+    return [System.Drawing.Color]::FromArgb(
+        [int]($a.R + ($b.R - $a.R) * $t),
+        [int]($a.G + ($b.G - $a.G) * $t),
+        [int]($a.B + ($b.B - $a.B) * $t))
+}
+
+# приближение значения к цели с замедлением в конце (ease-out)
+# плавное приближение значения к цели: скорость зависит от времени (dt, мс), а не от частоты кадров
+function Ease([double]$cur, [double]$target, [double]$dt, [double]$tau) {
+    $d = $target - $cur
+    if ([Math]::Abs($d) -lt 0.012) { return $target }
+    return ($cur + $d * (1.0 - [Math]::Exp(-$dt / $tau)))
+}
+
+function New-RoundPath([double]$x, [double]$y, [double]$w, [double]$h, [double]$r) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = [single]($r * 2)
+    $p.AddArc([single]$x, [single]$y, $d, $d, 180, 90)
+    $p.AddArc([single]($x + $w - $d), [single]$y, $d, $d, 270, 90)
+    $p.AddArc([single]($x + $w - $d), [single]($y + $h - $d), $d, $d, 0, 90)
+    $p.AddArc([single]$x, [single]($y + $h - $d), $d, $d, 90, 90)
+    $p.CloseFigure()
+    return $p
+}
+
+$script:FxClock = [System.Diagnostics.Stopwatch]::StartNew()
+$script:FxLast = 0.0
+$script:LastCursor = [System.Drawing.Point]::Empty
+$script:CardsBusy = $true
+# ---------- звуки (собственные, синтезируются при первом запуске) ----------
+$script:SoundDir = Join-Path $script:LogDir 'sounds-v2'
+$script:SoundsReady = $false
+$script:SoundGen = $null
+$script:SoundPlayers = @{}
+$script:LastSound = @{}
+$script:SoundCs = @'
+using System;
+using System.IO;
+
+public static class SoundGen {
+    const int SR = 44100;
+    static Random rng = new Random(20260);
+
+    static double[][] Buf(double sec) {
+        int n = (int)(sec * SR);
+        return new double[][] { new double[n], new double[n] };
+    }
+
+    // нота: набор обертонов (ratios/amps) задаёт тембр, pan от -1 (лево) до +1 (право), vib - глубина вибрато (Гц)
+    static void Note(double[][] b, double start, double f0, double f1, double dur, double amp,
+                     double atk, double tau, double[] ratios, double[] amps, double pan, double vib) {
+        int s0 = (int)(start * SR);
+        int n = (int)(dur * SR);
+        double gl = Math.Cos((pan + 1.0) * Math.PI / 4.0);
+        double gr = Math.Sin((pan + 1.0) * Math.PI / 4.0);
+        double[] ph = new double[ratios.Length];
+        for (int i = 0; i < n; i++) {
+            int idx = s0 + i;
+            if (idx >= b[0].Length) break;
+            double t = (double)i / SR;
+            double u = t / dur;
+            double f = f0 + (f1 - f0) * u;
+            if (vib > 0.0) f *= 1.0 + 0.004 * Math.Sin(2.0 * Math.PI * vib * t);
+            double env = (1.0 - Math.Exp(-t / atk)) * Math.Exp(-t / tau);
+            double v = 0.0;
+            for (int k = 0; k < ratios.Length; k++) {
+                ph[k] += 2.0 * Math.PI * f * ratios[k] / SR;
+                v += amps[k] * Math.Sin(ph[k]);
+            }
+            v *= amp * env;
+            b[0][idx] += v * gl;
+            b[1][idx] += v * gr;
+        }
+    }
+
+    // шумовой «вздох»: фильтрованный шум, частота среза плавно меняется
+    static void Sweep(double[][] b, double start, double dur, double amp, double fromHz, double toHz, double pan) {
+        int s0 = (int)(start * SR);
+        int n = (int)(dur * SR);
+        double gl = Math.Cos((pan + 1.0) * Math.PI / 4.0);
+        double gr = Math.Sin((pan + 1.0) * Math.PI / 4.0);
+        double y = 0.0;
+        for (int i = 0; i < n; i++) {
+            int idx = s0 + i;
+            if (idx >= b[0].Length) break;
+            double t = (double)i / n;
+            double fc = fromHz + (toHz - fromHz) * t;
+            double a = 1.0 - Math.Exp(-2.0 * Math.PI * fc / SR);
+            double x = rng.NextDouble() * 2.0 - 1.0;
+            y += a * (x - y);
+            double v = y * amp * Math.Sin(Math.PI * t);
+            b[0][idx] += v * gl;
+            b[1][idx] += v * gr;
+        }
+    }
+
+    class Comb {
+        double[] buf; int idx; double fb; double damp; double last;
+        public Comb(int len, double feedback, double damping) { buf = new double[len]; fb = feedback; damp = damping; }
+        public double Process(double x) {
+            double o = buf[idx];
+            last = o * (1.0 - damp) + last * damp;
+            buf[idx] = x + last * fb;
+            idx++;
+            if (idx >= buf.Length) idx = 0;
+            return o;
+        }
+    }
+
+    class Allpass {
+        double[] buf; int idx;
+        public Allpass(int len) { buf = new double[len]; }
+        public double Process(double x) {
+            double b0 = buf[idx];
+            double o = -x + b0;
+            buf[idx] = x + b0 * 0.5;
+            idx++;
+            if (idx >= buf.Length) idx = 0;
+            return o;
+        }
+    }
+
+    // объёмная реверберация (стерео, по схеме Schroeder/Freeverb)
+    static void Reverb(double[][] b, double wet, double room, double damp) {
+        int n = b[0].Length;
+        int[] cl = new int[] { 1116, 1188, 1277, 1356, 1422, 1491 };
+        int[] al = new int[] { 556, 441, 341 };
+        double fb = 0.70 + room * 0.28;
+        Comb[][] c = new Comb[2][];
+        Allpass[][] a = new Allpass[2][];
+        for (int ch = 0; ch < 2; ch++) {
+            c[ch] = new Comb[cl.Length];
+            a[ch] = new Allpass[al.Length];
+            for (int i = 0; i < cl.Length; i++) c[ch][i] = new Comb(cl[i] + ch * 23, fb, damp);
+            for (int i = 0; i < al.Length; i++) a[ch][i] = new Allpass(al[i] + ch * 11);
+        }
+        for (int i = 0; i < n; i++) {
+            double inp = (b[0][i] + b[1][i]) * 0.5 * 0.3;
+            for (int ch = 0; ch < 2; ch++) {
+                double sum = 0.0;
+                for (int k = 0; k < cl.Length; k++) sum += c[ch][k].Process(inp);
+                for (int k = 0; k < al.Length; k++) sum = a[ch][k].Process(sum);
+                b[ch][i] += sum * wet;
+            }
+        }
+    }
+
+    static void Save(string path, double[][] b, double peak) {
+        int n = b[0].Length;
+        double mx = 0.0;
+        for (int ch = 0; ch < 2; ch++)
+            for (int i = 0; i < n; i++) { double a = Math.Abs(b[ch][i]); if (a > mx) mx = a; }
+        double g = mx > 0.0 ? peak / mx : 1.0;
+        int fade = (int)(0.04 * SR);
+        using (MemoryStream ms = new MemoryStream())
+        using (BinaryWriter bw = new BinaryWriter(ms)) {
+            int dataLen = n * 4;
+            bw.Write(new byte[] { 0x52, 0x49, 0x46, 0x46 });
+            bw.Write(36 + dataLen);
+            bw.Write(new byte[] { 0x57, 0x41, 0x56, 0x45 });
+            bw.Write(new byte[] { 0x66, 0x6d, 0x74, 0x20 });
+            bw.Write(16);
+            bw.Write((short)1);
+            bw.Write((short)2);
+            bw.Write(SR);
+            bw.Write(SR * 4);
+            bw.Write((short)4);
+            bw.Write((short)16);
+            bw.Write(new byte[] { 0x64, 0x61, 0x74, 0x61 });
+            bw.Write(dataLen);
+            for (int i = 0; i < n; i++) {
+                int fromEnd = n - 1 - i;
+                for (int ch = 0; ch < 2; ch++) {
+                    double v = b[ch][i] * g;
+                    if (fromEnd < fade) v *= (double)fromEnd / fade;
+                    if (i < 48) v *= (double)i / 48.0;
+                    if (v > 1.0) v = 1.0;
+                    if (v < -1.0) v = -1.0;
+                    bw.Write((short)(v * 32000.0));
+                }
+            }
+            bw.Flush();
+            File.WriteAllBytes(path, ms.ToArray());
+        }
+    }
+
+    public static void Build(string dir) {
+        Directory.CreateDirectory(dir);
+        double[] bellR = new double[] { 1.0, 2.76, 5.40, 8.93 };
+        double[] bellA = new double[] { 1.0, 0.42, 0.20, 0.07 };
+        double[] glassR = new double[] { 1.0, 2.0, 3.0 };
+        double[] glassA = new double[] { 1.0, 0.25, 0.08 };
+        double[] sineR = new double[] { 1.0 };
+        double[] sineA = new double[] { 1.0 };
+        double[] padR = new double[] { 1.0, 2.0, 3.0 };
+        double[] padA = new double[] { 1.0, 0.18, 0.06 };
+        double[] triR = new double[] { 1.0, 3.0, 5.0 };
+        double[] triA = new double[] { 1.0, 0.11, 0.04 };
+        double[][] b;
+
+        // наведение: лёгкий воздушный «тик»
+        b = Buf(0.42);
+        Sweep(b, 0.0, 0.05, 0.30, 9000, 3000, 0.0);
+        Note(b, 0.0, 2093, 2093, 0.18, 0.5, 0.001, 0.035, bellR, bellA, -0.25, 0.0);
+        Reverb(b, 0.30, 0.55, 0.35);
+        Save(Path.Combine(dir, "hover.wav"), b, 0.18);
+
+        // нажатие: мягкий низкий «толчок» и стеклянный отзвук
+        b = Buf(0.7);
+        Note(b, 0.0, 95, 52, 0.22, 0.9, 0.002, 0.07, sineR, sineA, 0.0, 0.0);
+        Note(b, 0.0, 880, 880, 0.35, 0.35, 0.001, 0.07, bellR, bellA, 0.15, 0.0);
+        Reverb(b, 0.35, 0.6, 0.3);
+        Save(Path.Combine(dir, "click.wav"), b, 0.34);
+
+        // выбор: толчок и восходящие «стеклянные» ноты
+        b = Buf(1.3);
+        Note(b, 0.0, 110, 60, 0.25, 0.8, 0.002, 0.08, sineR, sineA, 0.0, 0.0);
+        Note(b, 0.0, 784, 784, 0.9, 0.5, 0.003, 0.16, bellR, bellA, -0.2, 0.0);
+        Note(b, 0.07, 1175, 1175, 0.9, 0.45, 0.003, 0.18, bellR, bellA, 0.2, 0.0);
+        Note(b, 0.14, 1568, 1568, 0.7, 0.25, 0.003, 0.14, bellR, bellA, 0.0, 0.0);
+        Reverb(b, 0.60, 0.75, 0.30);
+        Save(Path.Combine(dir, "select.wav"), b, 0.40);
+
+        // назад: нисходящие ноты
+        b = Buf(1.2);
+        Note(b, 0.0, 988, 988, 0.8, 0.45, 0.003, 0.14, bellR, bellA, 0.2, 0.0);
+        Note(b, 0.08, 740, 740, 0.9, 0.45, 0.003, 0.15, bellR, bellA, -0.2, 0.0);
+        Note(b, 0.16, 554, 554, 0.9, 0.35, 0.003, 0.15, bellR, bellA, 0.0, 0.0);
+        Note(b, 0.0, 90, 55, 0.2, 0.4, 0.002, 0.06, sineR, sineA, 0.0, 0.0);
+        Reverb(b, 0.55, 0.7, 0.3);
+        Save(Path.Combine(dir, "back.wav"), b, 0.36);
+
+        // переключатель: скольжение вверх и искры
+        b = Buf(0.9);
+        Note(b, 0.0, 520, 1040, 0.18, 0.6, 0.004, 0.09, glassR, glassA, 0.0, 0.0);
+        Note(b, 0.10, 2637, 2637, 0.45, 0.28, 0.001, 0.10, bellR, bellA, 0.3, 0.0);
+        Sweep(b, 0.0, 0.2, 0.12, 2000, 8000, 0.0);
+        Reverb(b, 0.50, 0.65, 0.3);
+        Save(Path.Combine(dir, "toggle.wav"), b, 0.34);
+
+        // готово: мерцающее арпеджио на мягкой подложке
+        b = Buf(2.6);
+        double[] arp = new double[] { 523.25, 659.25, 783.99, 1046.5, 1318.5 };
+        for (int i = 0; i < arp.Length; i++)
+            Note(b, i * 0.09, arp[i], arp[i], 1.6, 0.5 - 0.04 * i, 0.003, 0.30 + 0.05 * i, bellR, bellA, -0.4 + 0.2 * i, 0.0);
+        Note(b, 0.0, 261.63, 261.63, 1.8, 0.28, 0.15, 0.7, padR, padA, -0.3, 0.3);
+        Note(b, 0.0, 392.0, 392.0, 1.8, 0.22, 0.15, 0.7, padR, padA, 0.3, 0.3);
+        Reverb(b, 0.75, 0.85, 0.25);
+        Save(Path.Combine(dir, "done.wav"), b, 0.46);
+
+        // ошибка: два приглушённых низких тона
+        b = Buf(1.1);
+        Note(b, 0.0, 233, 233, 0.45, 0.7, 0.003, 0.16, triR, triA, -0.15, 5.0);
+        Note(b, 0.16, 175, 175, 0.6, 0.7, 0.003, 0.20, triR, triA, 0.15, 5.0);
+        Reverb(b, 0.25, 0.5, 0.45);
+        Save(Path.Combine(dir, "error.wav"), b, 0.40);
+
+        // запуск: кинематографичный «вдох», тёплая подложка и блеск
+        b = Buf(5.4);
+        Sweep(b, 0.0, 1.3, 0.35, 300, 3500, -0.3);
+        Sweep(b, 0.1, 1.3, 0.30, 400, 4200, 0.3);
+        double[] fr = new double[] { 65.41, 130.81, 196.0, 261.63, 329.63, 392.0, 523.25 };
+        double[] fa = new double[] { 0.55, 0.70, 0.60, 0.55, 0.40, 0.35, 0.28 };
+        for (int i = 0; i < fr.Length; i++) {
+            Note(b, 0.10 + 0.05 * i, fr[i], fr[i], 3.8, fa[i] * 0.35, 0.7, 1.5, padR, padA, -0.5, 0.3);
+            Note(b, 0.10 + 0.05 * i, fr[i] * 1.003, fr[i] * 1.003, 3.8, fa[i] * 0.30, 0.8, 1.5, padR, padA, 0.5, 0.4);
+        }
+        Note(b, 0.90, 1568, 1568, 2.6, 0.28, 0.003, 0.80, bellR, bellA, -0.3, 0.0);
+        Note(b, 1.05, 2093, 2093, 2.4, 0.22, 0.003, 0.70, bellR, bellA, 0.3, 0.0);
+        Note(b, 1.20, 2637, 2637, 2.2, 0.18, 0.003, 0.60, bellR, bellA, -0.1, 0.0);
+        Note(b, 1.50, 3136, 3136, 1.8, 0.12, 0.003, 0.50, bellR, bellA, 0.2, 0.0);
+        Reverb(b, 0.90, 0.92, 0.20);
+        Save(Path.Combine(dir, "start.wav"), b, 0.55);
+    }
+}
+'@
+
+function Test-SoundFiles {
+    foreach ($n in 'hover', 'click', 'select', 'back', 'toggle', 'done', 'error', 'start') {
+        if (-not (Test-Path -LiteralPath (Join-Path $script:SoundDir ($n + '.wav')))) { return $false }
+    }
+    return $true
+}
+
+# синтез звуков идёт в отдельном потоке и один раз: файлы кэшируются в ProgramData
+function Start-SoundGen {
+    if (Test-SoundFiles) { $script:SoundsReady = $true; return }
+    try {
+        $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+        $rs.Open()
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript('param($cs, $dir) Add-Type -TypeDefinition $cs -Language CSharp; [SoundGen]::Build($dir)')
+        [void]$ps.AddArgument($script:SoundCs)
+        [void]$ps.AddArgument($script:SoundDir)
+        $script:SoundGen = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
+    } catch { Write-Log ('Звуки недоступны: ' + $_.Exception.Message) }
+}
+
+function Check-SoundGen {
+    if (-not $script:SoundGen) { return }
+    if (-not $script:SoundGen.Handle.IsCompleted) { return }
+    $g = $script:SoundGen
+    $script:SoundGen = $null
+    try { [void]$g.PS.EndInvoke($g.Handle) } catch {}
+    try { $g.PS.Dispose(); $g.RS.Close(); $g.RS.Dispose() } catch {}
+    if (Test-SoundFiles) {
+        $script:SoundsReady = $true
+        Play-Sound 'start'
+    } else {
+        Write-Log 'Звуки не удалось создать (компиляция недоступна). Программа работает без звука.'
+    }
+}
+
+function Play-Sound([string]$name) {
+    if (-not $script:FxSound -or -not $script:SoundsReady) { return }
+    try {
+        $now = [Environment]::TickCount
+        if ($name -eq 'hover' -and ([Math]::Abs($now - [int]$script:LastSound['hover']) -lt 70)) { return }
+        $script:LastSound[$name] = $now
+        $p = $script:SoundPlayers[$name]
+        if (-not $p) {
+            $path = Join-Path $script:SoundDir ($name + '.wav')
+            if (-not (Test-Path -LiteralPath $path)) { return }
+            $p = New-Object System.Media.SoundPlayer($path)
+            $p.Load()
+            $script:SoundPlayers[$name] = $p
+        }
+        $p.Play()
+    } catch {}
+}
+
+# ---------- анимация кнопок ----------
+function Update-BtnVisual($b) { $b.Invalidate() }
+function Set-BtnTarget($b, [string]$key, [double]$value) {
+    $t = $b.Tag
+    if (-not $t) { return }
+    $t['T' + $key] = $value
+    if ($script:FxAnim) {
+        if (-not $script:AnimBtns.Contains($b)) { [void]$script:AnimBtns.Add($b) }
+    } else {
+        $t[$key] = $value
+        Update-BtnVisual $b
+    }
+}
+
+# ---------- переключатель (с плавным движением бегунка) ----------
+function Set-SwitchState($sw, [bool]$on, [bool]$instant = $false) {
+    $t = $sw.Tag
+    $t.On = $on
+    if ($on) { $t.Target = 1.0 } else { $t.Target = 0.0 }
+    if ($instant -or -not $script:FxAnim) { $t.Pos = $t.Target }
+    $sw.Invalidate()
+}
+
+function New-Switch([bool]$on, [scriptblock]$handler) {
+    $sw = New-Object System.Windows.Forms.Panel
+    $sw.Size = New-Object System.Drawing.Size(48, 24)
+    $sw.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $sw.BackColor = $script:Pal.Back
+    try { $sw.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($sw, $true, $null) } catch {}
+    if ($on) { $p0 = 1.0 } else { $p0 = 0.0 }
+    $sw.Tag = @{ On = $on; Pos = $p0; Target = $p0; Handler = $handler }
+    $sw.Add_Paint({
+        param($sender, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $w = $sender.Width - 1
+        $h = $sender.Height - 1
+        $pos = [double]$sender.Tag.Pos
+        $tc = Blend-Color $script:Pal.SwitchOff $script:Pal.Accent $pos
+        $br = New-Object System.Drawing.SolidBrush($tc)
+        $g.FillEllipse($br, 0, 0, $h, $h)
+        $g.FillEllipse($br, ($w - $h), 0, $h, $h)
+        $g.FillRectangle($br, [int]($h / 2), 0, ($w - $h), $h)
+        $br.Dispose()
+        $pad = 3
+        $d = $h - 2 * $pad
+        $x = [int]($pad + $pos * ($w - $h))
+        $g.FillEllipse([System.Drawing.Brushes]::White, $x, $pad, $d, $d)
+    })
+    $sw.Add_Click({
+        param($sender, $e)
+        $new = -not [bool]$sender.Tag.On
+        Set-SwitchState $sender $new
+        Play-Sound 'toggle'
+        if ($sender.Tag.Handler) { & $sender.Tag.Handler $new }
+    })
+    [void]$script:Switches.Add($sw)
+    return $sw
+}
+
+# ---------- плавные переходы (снимок экрана затухает поверх нового вида) ----------
+function New-ScreenSnap($ctl) {
+    try {
+        if (-not $script:form.Visible -or $script:form.WindowState -eq 'Minimized' -or -not $ctl.IsHandleCreated) { return $null }
+        $w = $ctl.ClientSize.Width
+        $h = $ctl.ClientSize.Height
+        if ($w -lt 2 -or $h -lt 2) { return $null }
+        $bmp = New-Object System.Drawing.Bitmap($w, $h)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $pt = $ctl.PointToScreen([System.Drawing.Point]::Empty)
+        $g.CopyFromScreen($pt, [System.Drawing.Point]::Empty, (New-Object System.Drawing.Size($w, $h)))
+        $g.Dispose()
+        return $bmp
+    } catch { return $null }
+}
+
+function Stop-Fade {
+    if (-not $script:Fade) { return }
+    $f = $script:Fade
+    $script:Fade = $null
+    try { $f.Form.Hide(); $f.Form.Close(); $f.Form.Dispose() } catch {}
+    try { $f.Bmp.Dispose() } catch {}
+}
+# Окно-наложение: отдельное безрамочное окно со снимком старого вида, его прозрачность плавно уменьшается,
+# и под ним проявляется новый интерфейс. Оно не берёт фокус и не перехватывает мышь.
+function Start-Fade($regionCtl, $snap, [double]$durMs, [bool]$hold = $false, [int]$slide = 0) {
+    Stop-Fade
+    if (-not $snap) { return }
+    try {
+        $pt = $regionCtl.PointToScreen([System.Drawing.Point]::Empty)
+        $ov = New-Object System.Windows.Forms.Form
+        $ov.FormBorderStyle = 'None'
+        $ov.ShowInTaskbar = $false
+        $ov.StartPosition = 'Manual'
+        $ov.BackgroundImage = $snap
+        $ov.BackgroundImageLayout = 'None'
+        $ov.ClientSize = $snap.Size
+        $ov.Owner = $script:form
+        try { $ov.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($ov, $true, $null) } catch {}
+        $hnd = $ov.Handle
+        $ex = [Native.Win]::GetWindowLong($hnd, -20)
+        [void][Native.Win]::SetWindowLong($hnd, -20, ($ex -bor 0x08000000 -bor 0x80 -bor 0x20))   # NOACTIVATE | TOOLWINDOW | TRANSPARENT (клики проходят насквозь)
+        $ov.Location = $pt
+        $ov.Opacity = 0.999   # включает «слоистое» окно, чтобы клики проходили сквозь него
+        [void][Native.Win]::ShowWindow($hnd, 4)   # SW_SHOWNOACTIVATE
+        $script:Fade = @{ Form = $ov; Bmp = $snap; Alpha = 1.0; Dur = $durMs; Hold = $hold; Slide = $slide; X0 = [int]$pt.X; Y0 = [int]$pt.Y }
+    } catch {
+        try { $snap.Dispose() } catch {}
+        $script:Fade = $null
+    }
+}
+# ---------- один шаг всех анимаций (вызывается таймером ~60 раз в секунду) ----------
+function Step-Anims {
+    $now = $script:FxClock.Elapsed.TotalMilliseconds
+    $dt = $now - $script:FxLast
+    if ($dt -lt 1.0) { return }
+    if ($dt -gt 50.0) { $dt = 50.0 }
+    $script:FxLast = $now
+    # кнопки
+    for ($i = $script:AnimBtns.Count - 1; $i -ge 0; $i--) {
+        $b = $script:AnimBtns[$i]
+        $t = $b.Tag
+        $t.H = Ease ([double]$t.H) ([double]$t.TH) $dt 55.0
+        $t.P = Ease ([double]$t.P) ([double]$t.TP) $dt 30.0
+        $b.Invalidate()
+        if ([double]$t.H -eq [double]$t.TH -and [double]$t.P -eq [double]$t.TP) { $script:AnimBtns.RemoveAt($i) }
+    }
+    # карточки: подсветка рамки при наведении (курсор проверяется по координатам, дочерние элементы не мешают)
+    $pos = [System.Windows.Forms.Cursor]::Position
+    if ($pos.X -ne $script:LastCursor.X -or $pos.Y -ne $script:LastCursor.Y -or $script:CardsBusy) {
+        $script:LastCursor = $pos
+        $busy = $false
+        foreach ($c in $script:Cards) {
+            if (-not $c.Visible) { continue }
+            if ($c.RectangleToScreen($c.ClientRectangle).Contains($pos)) { $tgt = 1.0 } else { $tgt = 0.0 }
+            $cur = [double]$c.Tag.H
+            if ($script:FxAnim) { $new = Ease $cur $tgt $dt 90.0 } else { $new = $tgt }
+            if ($new -ne $cur) {
+                $c.Tag.H = $new
+                $c.Invalidate()
+                foreach ($ch in $c.Controls) { if ($ch -is [System.Windows.Forms.Button]) { $ch.Invalidate() } }
+            }
+            if ($new -ne $tgt) { $busy = $true }
+        }
+        $script:CardsBusy = $busy
+    }
+    # индикаторы заполнения (плавный рост до значения)
+    foreach ($m in $script:Meters) {
+        $mt = $m.Tag
+        if ([double]$mt.Pct -ne [double]$mt.Target) {
+            $mt.Pct = Ease ([double]$mt.Pct) ([double]$mt.Target) $dt 260.0
+            Update-Meter $m
+        }
+    }
+    # полоса прогресса фоновой операции и мерцающий блик баннера на главной
+    if ($script:prog -and $script:prog.Visible) { $script:prog.Invalidate() }
+    if ($script:FxAnim -and $script:hero -and $script:hero.Visible) {
+        $script:HeroAcc = $script:HeroAcc + $dt
+        if ($script:HeroAcc -ge 33.0) { $script:HeroAcc = 0.0; $script:hero.Invalidate() }
+    }
+    # переключатели
+    foreach ($sw in $script:Switches) {
+        $t = $sw.Tag
+        if ([double]$t.Pos -ne [double]$t.Target) {
+            $t.Pos = Ease ([double]$t.Pos) ([double]$t.Target) $dt 60.0
+            $sw.Invalidate()
+        }
+    }
+    # боковое меню: наведение и выбор
+    if ($script:MenuHov -and $script:menu) {
+        $sel = $script:MenuSelected
+        for ($i = 0; $i -lt $script:MenuHov.Length; $i++) {
+            if ($i -eq $script:MenuHoverIdx -and $i -ne $sel) { $th = 1.0 } else { $th = 0.0 }
+            if ($i -eq $sel) { $ts = 1.0 } else { $ts = 0.0 }
+            if ($script:FxAnim) {
+                $nh = Ease $script:MenuHov[$i] $th $dt 70.0
+                $ns = Ease $script:MenuSel[$i] $ts $dt 90.0
+            } else { $nh = $th; $ns = $ts }
+            if ($nh -ne $script:MenuHov[$i] -or $ns -ne $script:MenuSel[$i]) {
+                $script:MenuHov[$i] = $nh
+                $script:MenuSel[$i] = $ns
+                $script:menu.Invalidate((Get-MenuItemRect $i))
+            }
+        }
+    }
+    # растворение снимка при переходе между разделами / темами (по времени)
+    if ($script:Fade -and -not $script:Fade.Hold) {
+        $script:Fade.Alpha = [double]$script:Fade.Alpha - $dt / [double]$script:Fade.Dur
+        if ($script:Fade.Alpha -le 0.0) { Stop-Fade }
+        else {
+            try {
+                $al = [Math]::Max(0.0, [Math]::Min(1.0, [double]$script:Fade.Alpha))
+                $script:Fade.Form.Opacity = $al
+                if ([int]$script:Fade.Slide -ne 0) {
+                    $dx = [int]([double]$script:Fade.Slide * (1.0 - $al) * (1.0 - $al))
+                    $script:Fade.Form.Location = New-Object System.Drawing.Point(([int]$script:Fade.X0 - $dx), [int]$script:Fade.Y0)
+                }
+            } catch {}
+        }
+    }
+}
+# цвет поверхности под кнопкой: нужен, чтобы углы скруглённой кнопки сливались с карточкой или баннером
+function Get-SurfaceColor($ctl) {
+    $p = $ctl.Parent
+    while ($p) {
+        if ($script:hero -and $p -eq $script:hero -and $p.Width -gt 0) {
+            $tt = [Math]::Min(1.0, [Math]::Max(0.0, ($ctl.Left + $ctl.Width / 2.0) / [double]$p.Width))
+            return (Blend-Color $script:Pal.HeroA $script:Pal.HeroB $tt)
+        }
+        if ($p.Tag -is [hashtable] -and $p.Tag.ContainsKey('H') -and $script:Cards.Contains($p)) {
+            return (Blend-Color $script:Pal.Card $script:Pal.BtnHover (0.45 * [double]$p.Tag.H))
+        }
+        if ($p.BackColor.A -eq 255) { return $p.BackColor }
+        $p = $p.Parent
+    }
+    return $script:Pal.Back
+}
+
+function Set-BtnTheme($b) {
+    $t = $b.Tag
+    if (-not ($t -is [hashtable])) {
+        $t = @{ Kind = [string]$b.Tag; H = 0.0; TH = 0.0; P = 0.0; TP = 0.0 }
+        $b.Tag = $t
+    }
+    $P = $script:Pal
+    switch ($t.Kind) {
+        'primary' {
+            $t.Colors = @{ Base = $P.Accent; Hover = $P.AccentHover; Down = $P.AccentDown; Border = $P.Accent; BorderHover = $P.AccentHover; Fore = $P.AccentFore }
+        }
+        'danger' {
+            $t.Colors = @{ Base = $P.BtnBack; Hover = $P.DangerHover; Down = $P.DangerDown; Border = $P.DangerBorder; BorderHover = $P.DangerFore; Fore = $P.DangerFore }
+        }
+        default {
+            $t.Colors = @{ Base = $P.BtnBack; Hover = $P.BtnHover; Down = $P.BtnDown; Border = $P.Line; BorderHover = $P.Accent; Fore = $P.Text }
+        }
+    }
+    $b.ForeColor = $t.Colors.Fore
+    $b.Invalidate()
+}
+
+function New-Btn([string]$text, [int]$w = 170, [string]$kind = 'default') {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text
+    $b.Tag = @{ Kind = $kind; H = 0.0; TH = 0.0; P = 0.0; TP = 0.0 }
+    $b.Size = New-Object System.Drawing.Size($w, 34)
+    $b.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 4)
+    $b.FlatStyle = 'Flat'
+    $b.UseVisualStyleBackColor = $false
+    $b.Cursor = [System.Windows.Forms.Cursors]::Hand
+    $b.FlatAppearance.BorderSize = 0
+    try { $b.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($b, $true, $null) } catch {}
+    Set-BtnTheme $b
+    $b.Add_Paint({
+        param($sender, $e)
+        $t = $sender.Tag
+        if (-not $t -or -not $t.Colors) { return }
+        $c = $t.Colors
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $pb = Get-SurfaceColor $sender
+        $g.Clear($pb)
+        $bg = Blend-Color (Blend-Color $c.Base $c.Hover ([double]$t.H)) $c.Down ([double]$t.P)
+        $bd = Blend-Color $c.Border $c.BorderHover ([double]$t.H)
+        $fore = $c.Fore
+        if (-not $sender.Enabled) {
+            $bg = Blend-Color $bg $pb 0.6
+            $bd = Blend-Color $bd $pb 0.6
+            $fore = Blend-Color $fore $pb 0.55
+        }
+        $hh = [double]$t.H
+        $pp = [double]$t.P
+        if ($hh -gt 0.03 -and $sender.Enabled) {
+            $gp = New-RoundPath 1.0 1.0 ($sender.Width - 3) ($sender.Height - 3) 10
+            $gpen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb([int](80 * $hh * (1.0 - $pp)), $c.BorderHover), 2)
+            $g.DrawPath($gpen, $gp)
+            $gpen.Dispose()
+            $gp.Dispose()
+        }
+        $ins = 2.0 + 1.2 * $pp
+        $path = New-RoundPath $ins $ins ($sender.Width - 2 * $ins - 1) ($sender.Height - 2 * $ins - 1) 8
+        $br = New-Object System.Drawing.SolidBrush($bg)
+        $g.FillPath($br, $path)
+        $br.Dispose()
+        $pen = New-Object System.Drawing.Pen($bd, 1)
+        $g.DrawPath($pen, $path)
+        $pen.Dispose()
+        $path.Dispose()
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $sender.Text, $sender.Font, $sender.ClientRectangle, $fore, $bg, [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, EndEllipsis, NoPrefix, SingleLine')
+    })
+    $b.Add_MouseEnter({ param($sender, $e) if ($sender.Enabled) { Set-BtnTarget $sender 'H' 1.0; Play-Sound 'hover' } })
+    $b.Add_MouseLeave({ param($sender, $e) Set-BtnTarget $sender 'H' 0.0; Set-BtnTarget $sender 'P' 0.0 })
+    $b.Add_MouseDown({ param($sender, $e) if ($sender.Enabled) { Set-BtnTarget $sender 'P' 1.0; Play-Sound 'click' } })
+    $b.Add_MouseUp({ param($sender, $e) Set-BtnTarget $sender 'P' 0.0 })
+    return $b
+}
+
+function New-TopBar {
+    $p = New-Object System.Windows.Forms.FlowLayoutPanel
+    $p.Dock = 'Top'
+    $p.Height = 46
+    $p.WrapContents = $false
+    $p.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+    return $p
+}
+function Add-Col($lv, [string]$text, [int]$w) {
+    [void]$lv.Columns.Add($text, [int]($w * $script:Scale))
+}
+$script:HeaderFont = New-Object System.Drawing.Font('Segoe UI Semibold', 9)
+
+# последняя колонка занимает всё оставшееся место (иначе справа остаётся светлый «хвост» заголовка)
+function Fit-LastColumn($lv) {
+    try {
+        $n = $lv.Columns.Count
+        if ($n -lt 1) { return }
+        $sum = 0
+        for ($i = 0; $i -lt ($n - 1); $i++) { $sum += $lv.Columns[$i].Width }
+        $w = $lv.ClientSize.Width - $sum
+        $min = [int](160 * $script:Scale)
+        if ($w -lt $min) { $w = $min }
+        if ($lv.Columns[$n - 1].Width -ne $w) { $lv.Columns[$n - 1].Width = $w }
+    } catch {}
+}
+
+function New-List([bool]$checks) {
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Dock = 'Fill'
+    $lv.View = 'Details'
+    $lv.FullRowSelect = $true
+    $lv.GridLines = $false
+    $lv.CheckBoxes = $checks
+    $lv.HideSelection = $false
+    $lv.BorderStyle = 'None'
+    $lv.HeaderStyle = 'Nonclickable'
+    $lv.BackColor = $script:Pal.Card
+    $lv.ForeColor = $script:Pal.Text
+    $il = New-Object System.Windows.Forms.ImageList
+    $il.ImageSize = New-Object System.Drawing.Size(1, [int](38 * $script:Scale))
+    $lv.SmallImageList = $il
+    try {
+        $lv.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($lv, $true, $null)
+    } catch {}
+    $lv.OwnerDraw = $true
+    $lv.Add_DrawColumnHeader({
+        param($sender, $e)
+        $g = $e.Graphics
+        $br = New-Object System.Drawing.SolidBrush($script:Pal.HeaderBack)
+        $g.FillRectangle($br, $e.Bounds)
+        $br.Dispose()
+        $pen = New-Object System.Drawing.Pen($script:Pal.Line)
+        $g.DrawLine($pen, $e.Bounds.Left, ($e.Bounds.Bottom - 1), $e.Bounds.Right, ($e.Bounds.Bottom - 1))
+        $pen.Dispose()
+        $rect = New-Object System.Drawing.Rectangle(($e.Bounds.X + 12), $e.Bounds.Y, ($e.Bounds.Width - 14), $e.Bounds.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, [string]$e.Header.Text, $script:HeaderFont, $rect, $script:Pal.Muted, $script:Pal.HeaderBack, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis, NoPrefix')
+    })
+    $lv.Add_DrawSubItem({
+        param($sender, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $b = $e.Bounds
+        if ($e.ColumnIndex -eq 0) { $b = New-Object System.Drawing.Rectangle($b.X, $b.Y, $sender.Columns[0].Width, $b.Height) }
+        if ($e.Item.Selected) { $bg = $script:Pal.Sel }
+        elseif ([int]$sender.Tag.Hover -eq $e.ItemIndex) { $bg = Blend-Color $script:Pal.Card $script:Pal.BtnHover 0.55 }
+        else { $bg = $script:Pal.Card }
+        $br = New-Object System.Drawing.SolidBrush($bg)
+        $g.FillRectangle($br, $b)
+        $br.Dispose()
+        $pen = New-Object System.Drawing.Pen($script:Pal.Line)
+        $g.DrawLine($pen, $b.Left, ($b.Bottom - 1), $b.Right, ($b.Bottom - 1))
+        $pen.Dispose()
+        $x = $b.X + [int](12 * $script:Scale)
+        if ($e.ColumnIndex -eq 0 -and $sender.CheckBoxes) {
+            $sz = [int](18 * $script:Scale)
+            $y = $b.Y + [int](($b.Height - $sz) / 2)
+            $x = $b.X + [int](6 * $script:Scale)
+            $path = New-RoundPath $x $y $sz $sz 5
+            if ($e.Item.Checked) {
+                $fb = New-Object System.Drawing.SolidBrush($script:Pal.Accent)
+                $g.FillPath($fb, $path)
+                $fb.Dispose()
+                $cp = New-Object System.Drawing.Pen($script:Pal.AccentFore, ([single](2.0 * $script:Scale)))
+                $cp.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+                $cp.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+                $cp.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+                $p1 = New-Object System.Drawing.PointF([single]($x + 0.24 * $sz), [single]($y + 0.52 * $sz))
+                $p2 = New-Object System.Drawing.PointF([single]($x + 0.44 * $sz), [single]($y + 0.72 * $sz))
+                $p3 = New-Object System.Drawing.PointF([single]($x + 0.78 * $sz), [single]($y + 0.30 * $sz))
+                $g.DrawLines($cp, [System.Drawing.PointF[]]@($p1, $p2, $p3))
+                $cp.Dispose()
+            } else {
+                $bp = New-Object System.Drawing.Pen($script:Pal.BoxBorder, 1.5)
+                $g.DrawPath($bp, $path)
+                $bp.Dispose()
+            }
+            $path.Dispose()
+            $x = $x + $sz + [int](10 * $script:Scale)
+        }
+        $fore = $e.SubItem.ForeColor
+        $rect = New-Object System.Drawing.Rectangle($x, $b.Y, ($b.Right - $x - 6), $b.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($g, [string]$e.SubItem.Text, $sender.Font, $rect, $fore, $bg, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis, NoPrefix')
+    })
+    $lv.Tag = @{ Hover = -1 }
+    $lv.Add_MouseMove({
+        param($sender, $e)
+        $it = $sender.GetItemAt($e.X, $e.Y)
+        if ($it) { $ni = $it.Index } else { $ni = -1 }
+        $old = [int]$sender.Tag.Hover
+        if ($ni -ne $old) {
+            $sender.Tag.Hover = $ni
+            $cnt = $sender.Items.Count
+            if ($old -ge 0 -and $old -lt $cnt) { $sender.RedrawItems($old, $old, $false) }
+            if ($ni -ge 0 -and $ni -lt $cnt) { $sender.RedrawItems($ni, $ni, $false) }
+        }
+    })
+    $lv.Add_MouseLeave({
+        param($sender, $e)
+        $old = [int]$sender.Tag.Hover
+        $sender.Tag.Hover = -1
+        if ($old -ge 0 -and $old -lt $sender.Items.Count) { $sender.RedrawItems($old, $old, $false) }
+    })
+    $lv.Add_Resize({ param($sender, $e) Fit-LastColumn $sender })
+    $lv.Add_VisibleChanged({ param($sender, $e) if ($sender.Visible) { Fit-LastColumn $sender } })
+    return $lv
+}
+function New-Page([string]$title, [string]$subtitle = '') {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Dock = 'Fill'
+    $p.Visible = $false
+    $p.BackColor = $script:Pal.Back
+    $p.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 12)
+    $p.Tag = @{ Title = $title; Subtitle = $subtitle }
+    return $p
+}
+
+# ==========================================================================
+#  ФОНОВЫЕ ОПЕРАЦИИ: тяжёлая работа идёт в отдельном потоке, окно не «зависает»
+# ==========================================================================
+$script:Bg = $null
+$script:BgQueue = New-Object System.Collections.Queue
+$script:BgPrelude = $null
+$script:BgFuncNames = @(
+    'Write-Log', 'Set-Reg', 'Get-Reg', 'Remove-Reg', 'Format-Size', 'Get-TweakBlock',
+    'Get-SvcBackup', 'Save-SvcBackup', 'Restore-SvcStart', 'Split-TaskPath', 'Get-ExistingTasks',
+    'Get-PowerAC', 'Set-PowerAC', 'Test-Tweak', 'Invoke-Tweak', 'New-RestorePoint',
+    'Get-Targets', 'Remove-TreeSafe', 'Get-DirSize', 'Get-ItemSize', 'Get-CleanSize', 'Clear-Target',
+    'Get-InstalledAppNames', 'Remove-AppByName', 'Get-StartupEntries',
+    'Test-Protected', 'Find-Files', 'Get-HashOf', 'Send-ToRecycle', 'Get-DiagRows',
+    'Get-HwProfile', 'Test-DiskWrite', 'Invoke-LoadSample', 'Get-WinSatScores', 'Invoke-WinSat'
+)
+
+function Set-BusyUi([bool]$on, [string]$title = '') {
+    $script:content.Enabled = -not $on
+    $script:side.Enabled = -not $on
+    $script:prog.Visible = $on
+    $script:btnCancel.Visible = $on
+    $script:lblStatus.Text = $title
+}
+
+# исходный текст нужных функций берётся из самого скрипта и переносится в фоновый поток
+# исходный текст нужных функций берётся из работающей сессии (не зависит от пути к файлу, работает и в собранном .exe)
+function Get-FuncText([string]$name) {
+    $cmd = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cmd) { return $null }
+    $ast = $cmd.ScriptBlock.Ast
+    if ($ast -and $ast.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $ast.Parent.Extent.Text }
+    return ('function ' + $name + " {`n" + $cmd.ScriptBlock.ToString() + "`n}")
+}
+
+function Get-BgPrelude {
+    if ($script:BgPrelude) { return $script:BgPrelude }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('Add-Type -AssemblyName Microsoft.VisualBasic')
+    foreach ($n in $script:BgFuncNames) {
+        $txt = Get-FuncText $n
+        if ($txt) { [void]$sb.AppendLine($txt) }
+        else { Write-Log ('Предупреждение: функция не найдена для фонового потока: ' + $n) }
+    }
+    $script:BgPrelude = $sb.ToString()
+    return $script:BgPrelude
+}
+function ConvertTo-PlainTweak($t) {
+    $c = $null; $o1 = $null; $o2 = $null
+    if ($t.Check) { $c = $t.Check.ToString() }
+    if ($t.On) { $o1 = $t.On.ToString() }
+    if ($t.Off) { $o2 = $t.Off.ToString() }
+    return [pscustomobject]@{
+        Id = $t.Id; Name = $t.Name; Items = $t.Items; Svc = $t.Svc; SvcTarget = $t.SvcTarget
+        Tasks = $t.Tasks; Check = $c; On = $o1; Off = $o2
+    }
+}
+
+# один постоянный фоновый поток: функции загружаются в него один раз, поэтому операции стартуют мгновенно
+$script:BgRs = $null
+function Initialize-BgRunspace {
+    if ($script:BgRs -and $script:BgRs.RunspaceStateInfo.State -eq 'Opened') { return }
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+    $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::UseNewThread
+    $rs.Open()
+    $rs.SessionStateProxy.SetVariable('Sync', $script:Sync)
+    $rs.SessionStateProxy.SetVariable('LogQ', $script:LogQ)
+    $rs.SessionStateProxy.SetVariable('LogDir', $script:LogDir)
+    $rs.SessionStateProxy.SetVariable('LogFile', $script:LogFile)
+    $rs.SessionStateProxy.SetVariable('SvcBackup', $script:SvcBackup)
+    $rs.SessionStateProxy.SetVariable('guidRx', $guidRx)
+    $rs.SessionStateProxy.SetVariable('ProtectedRoots', $script:ProtectedRoots)
+    $rs.SessionStateProxy.SetVariable('SkipNames', $script:SkipNames)
+    $ps0 = [System.Management.Automation.PowerShell]::Create()
+    $ps0.Runspace = $rs
+    [void]$ps0.AddScript((Get-BgPrelude))
+    [void]$ps0.Invoke()
+    $ps0.Dispose()
+    $script:BgRs = $rs
+}
+
+function Start-Bg {
+    param([string]$Title, [scriptblock]$Work, $Data = $null, [scriptblock]$OnDone = $null, [switch]$Silent)
+    if ($script:Bg) {
+        $script:BgQueue.Enqueue(@($Title, $Work, $Data, $OnDone, [bool]$Silent))
+        return
+    }
+    $script:Sync.Cancel = $false
+    $script:Sync.Progress = ''
+    $script:Sync.Result = $null
+    $script:Sync.Error = $null
+    try {
+        Initialize-BgRunspace
+        $ps = [System.Management.Automation.PowerShell]::Create()
+        $ps.Runspace = $script:BgRs
+        [void]$ps.AddScript('$__w = [scriptblock]::Create($args[0]); try { & $__w $args[1] } catch { $Sync.Error = $_.Exception.Message }')
+        [void]$ps.AddArgument($Work.ToString())
+        [void]$ps.AddArgument($Data)
+        $handle = $ps.BeginInvoke()
+    } catch {
+        Write-Log ('Не удалось запустить фоновую операцию: ' + $_.Exception.Message)
+        return
+    }
+    $script:Bg = @{ PS = $ps; Handle = $handle; OnDone = $OnDone; Silent = [bool]$Silent; Title = $Title }
+    if ($Silent) { $script:lblStatus.Text = $Title } else { Set-BusyUi $true $Title }
+}
+function Complete-Bg {
+    $bg = $script:Bg
+    $script:Bg = $null
+    try { [void]$bg.PS.EndInvoke($bg.Handle) } catch { Write-Log ('Ошибка фоновой операции: ' + $_.Exception.Message) }
+    try { $bg.PS.Dispose() } catch {}
+    if ($bg.Silent) { $script:lblStatus.Text = '' } else { Set-BusyUi $false '' }
+    if ($script:Sync.Error) {
+        Write-Log ('Ошибка: ' + $script:Sync.Error)
+        Play-Sound 'error'
+        try { $script:txtLog.Visible = $true; $script:btnLog.Text = 'Журнал ▾' } catch {}
+    }
+    elseif (-not $bg.Silent) { Play-Sound 'done' }
+    if ($bg.OnDone) {
+        try { & $bg.OnDone } catch { Write-Log ('Ошибка обработки результата: ' + $_.Exception.Message) }
+    }
+    if (-not $script:Bg -and $script:BgQueue.Count -gt 0) {
+        $n = $script:BgQueue.Dequeue()
+        Start-Bg -Title $n[0] -Work $n[1] -Data $n[2] -OnDone $n[3] -Silent:([bool]$n[4])
+    }
+}
+
+function Stop-BgNow {
+    $script:Sync.Cancel = $true
+    if ($script:Bg) { try { [void]$script:Bg.PS.BeginStop($null, $null) } catch {} }
+}
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'Оптимизатор Windows'
+$form.Size = New-Object System.Drawing.Size(1180, 820)
+$form.StartPosition = 'CenterScreen'
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$form.AutoScaleMode = 'Dpi'
+$form.BackColor = $script:Pal.Back
+
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = 'Vertical'
+$txtLog.Dock = 'Bottom'
+$txtLog.Height = 80
+$txtLog.BorderStyle = 'None'
+$txtLog.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtLog.BackColor = $script:Pal.LogBack
+$txtLog.ForeColor = $script:Pal.Text
+$script:txtLog = $txtLog
+
+# ---------- Вкладка: Очистка ----------
+$tabClean = New-Page 'Очистка мусора' 'Сначала нажмите «Сканировать»: программа покажет, сколько места можно освободить. Закройте браузеры перед очисткой их кэша.'
+$lvC = New-List $true
+Add-Col $lvC 'Что чистим' 300
+Add-Col $lvC 'Размер' 110
+Add-Col $lvC 'Описание' 560
+foreach ($t in $CleanTargets) {
+    $it = New-Object System.Windows.Forms.ListViewItem($t.Name)
+    [void]$it.SubItems.Add('—')
+    [void]$it.SubItems.Add($t.Desc)
+    $it.Tag = $t
+    $it.Checked = [bool]$t.Checked
+    [void]$lvC.Items.Add($it)
+}
+$barC = New-TopBar
+$btnScan = New-Btn 'Сканировать' 150 'primary'
+$btnClean = New-Btn 'Очистить выбранное' 190 'danger'
+$lblTotal = New-Object System.Windows.Forms.Label
+$lblTotal.AutoSize = $true
+$lblTotal.Margin = New-Object System.Windows.Forms.Padding(8, 11, 0, 0)
+$lblTotal.ForeColor = $script:Pal.Muted
+$lblTotal.Text = 'Нажмите «Сканировать», чтобы узнать, сколько места можно освободить.'
+$barC.Controls.AddRange(@($btnScan, $btnClean, $lblTotal))
+$tabClean.Controls.Add($lvC)
+$tabClean.Controls.Add($barC)
+
+$btnScan.Add_Click({ Invoke-Scan })
+$btnClean.Add_Click({ Invoke-Clean })
+
+# ---------- Вкладка: Оптимизация ----------
+$tabOpt = New-Page 'Оптимизация системы' 'Галочка = настройка применена. Снимите галочку и нажмите «Применить», чтобы вернуть значение по умолчанию. Перед применением создаётся точка восстановления.'
+$lvT = New-List $true
+$lvT.ShowGroups = $true
+Add-Col $lvT 'Настройка' 400
+Add-Col $lvT 'Риск' 80
+Add-Col $lvT 'Что делает' 560
+$groups = @{}
+foreach ($c in $CatOrder) {
+    $g = New-Object System.Windows.Forms.ListViewGroup($c, $c)
+    [void]$lvT.Groups.Add($g)
+    $groups[$c] = $g
+}
+$script:origState = @{}
+
+$barT = New-TopBar
+$btnApply = New-Btn 'Применить изменения' 180 'primary'
+$btnP1 = New-Btn 'Профиль: безопасный' 150
+$btnP2 = New-Btn 'Профиль: игровой' 140
+$btnP3 = New-Btn 'Профиль: максимум' 150
+$btnNone = New-Btn 'Снять все' 90
+$btnReload = New-Btn 'Обновить' 90
+$barT.Controls.AddRange(@($btnApply, $btnP1, $btnP2, $btnP3, $btnNone, $btnReload))
+$tabOpt.Controls.Add($lvT)
+$tabOpt.Controls.Add($barT)
+
+function Select-Profile([int]$level) {
+    # отмечает настройки профиля; уже применённые и ручные отметки не снимает
+    foreach ($it in $lvT.Items) {
+        $lv = [int]$it.Tag.Level
+        if ($lv -gt 0 -and $lv -le $level) { $it.Checked = $true }
+    }
+}
+
+function Restart-Explorer {
+    Write-Log 'Перезапуск Проводника...'
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    # Windows сама перезапускает оболочку от имени пользователя, ждём до 5 секунд
+    for ($i = 0; $i -lt 25; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { return }
+    }
+    Start-Process -FilePath 'explorer.exe'
+}
+$btnApply.Add_Click({ Apply-Tweaks })
+$btnP1.Add_Click({ Select-Profile 1 })
+$btnP2.Add_Click({ Select-Profile 2 })
+$btnP3.Add_Click({
+    Select-Profile 3
+    Show-Msg 'Отмечен профиль «Максимум». Спорные, рискованные и «только вручную» настройки (HVCI, гибернация, геолокация, отключение служб Spooler/Search и др.) в него не входят. Просмотрите список перед применением.'
+})
+$btnNone.Add_Click({ foreach ($it in $lvT.Items) { $it.Checked = $false } })
+$btnReload.Add_Click({ Refresh-Tweaks })
+
+# ---------- Вкладка: Удаление приложений ----------
+$tabApps = New-Page 'Удаление лишних приложений' 'Удаляются только встроенные приложения, которые можно вернуть из Microsoft Store. Магазин, Калькулятор, Блокнот, Фото и Терминал в списке нет.'
+$lvA = New-List $true
+Add-Col $lvA 'Приложение' 400
+Add-Col $lvA 'Статус' 130
+Add-Col $lvA 'Имя пакета' 400
+$barA = New-TopBar
+$btnAScan = New-Btn 'Сканировать' 150 'primary'
+$btnARem = New-Btn 'Удалить выбранные' 190 'danger'
+$barA.Controls.AddRange(@($btnAScan, $btnARem))
+$tabApps.Controls.Add($lvA)
+$tabApps.Controls.Add($barA)
+
+$btnAScan.Add_Click({ Scan-Apps })
+$btnARem.Add_Click({ Remove-Apps })
+
+# ---------- Вкладка: Автозагрузка ----------
+$tabStart = New-Page 'Автозагрузка' 'Программа не удаляется, она просто перестаёт запускаться вместе с Windows. Антивирус, звук и видеодрайверы лучше не трогать.'
+$lvS = New-List $false
+Add-Col $lvS 'Программа' 240
+Add-Col $lvS 'Состояние' 110
+Add-Col $lvS 'Источник' 200
+Add-Col $lvS 'Команда' 460
+$barS = New-TopBar
+$btnSOff = New-Btn 'Отключить выбранное' 180
+$btnSOn = New-Btn 'Включить выбранное' 180
+$btnSRef = New-Btn 'Обновить' 120
+$barS.Controls.AddRange(@($btnSOff, $btnSOn, $btnSRef))
+$tabStart.Controls.Add($lvS)
+$tabStart.Controls.Add($barS)
+
+function Refresh-Startup {
+    $lvS.Items.Clear()
+    foreach ($e in (Get-StartupEntries)) {
+        $it = New-Object System.Windows.Forms.ListViewItem($e.Name)
+        [void]$it.SubItems.Add($(if ($e.Enabled) { 'Включено' } else { 'Отключено' }))
+        [void]$it.SubItems.Add($e.Src)
+        [void]$it.SubItems.Add($e.Cmd)
+        $it.Tag = $e
+        if (-not $e.Enabled) { $it.ForeColor = $script:Pal.Muted }
+        [void]$lvS.Items.Add($it)
+    }
+}
+function Toggle-Startup([bool]$enable) {
+    if ($lvS.SelectedItems.Count -eq 0) { Show-Msg 'Выберите строки в списке.'; return }
+    foreach ($it in @($lvS.SelectedItems)) {
+        try {
+            Set-StartupState $it.Tag $enable
+            Write-Log (($(if ($enable) { 'Автозагрузка включена: ' } else { 'Автозагрузка отключена: ' })) + $it.Tag.Name)
+        } catch { Write-Log ('ОШИБКА: ' + $_.Exception.Message) }
+    }
+    Refresh-Startup
+}
+$btnSOff.Add_Click({ Toggle-Startup $false })
+$btnSOn.Add_Click({ Toggle-Startup $true })
+$btnSRef.Add_Click({ Refresh-Startup })
+
+# ---------- Вкладка: Обслуживание ----------
+$tabMaint = New-Page 'Обслуживание' 'Служебные операции Windows. Результат каждого действия показывается внизу страницы и во всплывающем уведомлении.'
+$script:MaintCapture = $false
+$flow = New-Object System.Windows.Forms.FlowLayoutPanel
+$flow.Dock = 'Fill'
+$flow.Padding = New-Object System.Windows.Forms.Padding(4, 4, 12, 12)
+$flow.FlowDirection = 'TopDown'
+$flow.WrapContents = $false
+$flow.AutoScroll = $true
+$lblMaintOut = New-Object System.Windows.Forms.Label
+$lblMaintOut.Dock = 'Bottom'
+$lblMaintOut.Height = 22
+$lblMaintOut.Text = 'Результат последнего действия'
+$lblMaintOut.TextAlign = 'MiddleLeft'
+$lblMaintOut.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 10)
+$lblMaintOut.ForeColor = $script:Pal.Text
+$txtMaintOut = New-Object System.Windows.Forms.TextBox
+$txtMaintOut.Dock = 'Bottom'
+$txtMaintOut.Height = 88
+$txtMaintOut.Multiline = $true
+$txtMaintOut.ReadOnly = $true
+$txtMaintOut.ScrollBars = 'Vertical'
+$txtMaintOut.Font = New-Object System.Drawing.Font('Consolas', 9)
+$txtMaintOut.BorderStyle = 'FixedSingle'
+$tabMaint.Controls.Add($flow)
+$tabMaint.Controls.Add($lblMaintOut)
+$tabMaint.Controls.Add($txtMaintOut)
+
+function Add-MaintHeader([string]$text) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.Text = $text
+    $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 11)
+    $l.ForeColor = $script:Pal.Text
+    $l.Margin = New-Object System.Windows.Forms.Padding(0, 12, 0, 4)
+    $flow.Controls.Add($l)
+}
+
+# запуск действия: очищает поле результата, включает перехват журнала, ловит исключения
+function Invoke-MaintAction($action, [string]$title) {
+    $script:MaintCapture = $true
+    $script:txtMaintOut.Clear()
+    Write-Log ('▶ ' + $title)
+    try { & $action }
+    catch {
+        Write-Log ('Ошибка: ' + $_.Exception.Message)
+    }
+}
+
+function Add-MaintButton([string]$text, [string]$hint, [scriptblock]$action) {
+    $p = New-Object System.Windows.Forms.FlowLayoutPanel
+    $p.AutoSize = $true
+    $p.FlowDirection = 'LeftToRight'
+    $p.Margin = New-Object System.Windows.Forms.Padding(0)
+    $b = New-Btn $text 400 'default'
+    $b.Tag['Action'] = $action
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.ForeColor = $script:Pal.Muted
+    $l.Margin = New-Object System.Windows.Forms.Padding(6, 12, 0, 0)
+    $l.Text = $hint
+    $b.Add_Click({ param($sender, $e) Invoke-MaintAction $sender.Tag.Action $sender.Text })
+    $p.Controls.AddRange(@($b, $l))
+    $flow.Controls.Add($p)
+}
+
+# запуск внешней программы в отдельном окне с проверкой результата запуска
+function Start-Tool([string]$title, [string]$file, [string]$argLine = '') {
+    try {
+        if ($argLine) { Start-Process -FilePath $file -ArgumentList $argLine -ErrorAction Stop }
+        else { Start-Process -FilePath $file -ErrorAction Stop }
+        Write-Log ($title + ': запущено в отдельном окне.')
+    } catch {
+        Write-Log ('Не удалось запустить ' + $file + ': ' + $_.Exception.Message)
+    }
+}
+
+$sysDrive = $env:SystemDrive
+$script:LastDnsLabel = ''
+function Set-DnsServers($servers, [string]$label) {
+    $script:LastDnsLabel = $label
+    Start-Bg -Title 'Меняю DNS...' -Data @{ Servers = $servers; Label = $label } -Work {
+        param($Req)
+        $res = @{ Ok = 0; Fail = 0; None = $false }
+        try {
+            $all = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Status -eq 'Up' })
+            $ad = @($all | Where-Object { $_.HardwareInterface })
+            if ($ad.Count -eq 0) { $ad = $all }
+            if ($ad.Count -eq 0) { $res.None = $true; Write-Log 'Нет активных сетевых адаптеров.' }
+            foreach ($a in $ad) {
+                try {
+                    if ($Req.Servers) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $Req.Servers -ErrorAction Stop }
+                    else { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }
+                    $now = ((Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses) -join ', '
+                    if (-not $now) { $now = 'автоматически (от роутера)' }
+                    Write-Log ('  ' + $a.Name + ': DNS = ' + $now)
+                    $res.Ok++
+                } catch {
+                    Write-Log ('  ' + $a.Name + ': ошибка: ' + $_.Exception.Message)
+                    $res.Fail++
+                }
+            }
+            try { Clear-DnsClientCache -ErrorAction Stop } catch { & ipconfig.exe /flushdns | Out-Null }
+        } catch {
+            Write-Log ('Ошибка DNS: ' + $_.Exception.Message)
+            $res.Fail++
+        }
+        $Sync.Result = $res
+    } -OnDone {
+        $r = $script:Sync.Result
+        if ($r -and $r.Ok -gt 0 -and $r.Fail -eq 0) { Write-Log ('Готово: DNS ' + $script:LastDnsLabel + ', адаптеров: ' + $r.Ok) }
+        elseif ($r -and $r.Ok -gt 0) { Write-Log ('DNS изменён не на всех адаптерах: ' + $r.Ok + ' из ' + ($r.Ok + $r.Fail)) }
+        elseif ($r -and $r.None) { Write-Log 'DNS не изменён: нет активных адаптеров.' }
+        else { Write-Log 'Не удалось изменить DNS (подробности выше).' }
+    }
+}
+
+Add-MaintHeader 'Защита и обслуживание'
+Add-MaintButton 'Создать точку восстановления' 'Рекомендуется перед любыми серьёзными изменениями.' {
+    Start-RestorePointBg ('Оптимизатор Windows (вручную) ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+}
+Add-MaintButton 'Починить системные файлы (DISM + SFC)' 'Откроется окно с ходом проверки, это может занять 10–30 минут.' {
+    Start-Tool 'DISM + SFC' 'cmd.exe' '/k title DISM and SFC & DISM /Online /Cleanup-Image /RestoreHealth & sfc /scannow'
+}
+Add-MaintButton 'Очистить хранилище компонентов (WinSxS)' 'Удаляет замещённые версии системных компонентов после обновлений.' {
+    Start-Tool 'Очистка хранилища компонентов' 'cmd.exe' '/k title WinSxS cleanup & DISM /Online /Cleanup-Image /StartComponentCleanup'
+}
+Add-MaintButton 'Системная очистка Windows (cleanmgr)' 'Стандартная утилита. Нажмите в ней «Очистить системные файлы».' {
+    Start-Tool 'Очистка диска (cleanmgr)' 'cleanmgr.exe' ('/d ' + $sysDrive.Substring(0, 1))
+}
+Add-MaintHeader 'Диски и память'
+Add-MaintButton 'Проверить диск (chkdsk, без перезагрузки)' 'Онлайн-проверка файловой системы системного диска.' {
+    Start-Tool 'Проверка диска (chkdsk)' 'cmd.exe' ('/k title chkdsk & chkdsk ' + $sysDrive + ' /scan')
+}
+Add-MaintButton 'Оптимизировать диск (TRIM / дефрагментация)' 'SSD: TRIM, HDD: дефрагментация. Windows выбирает режим сама.' {
+    $letter = $sysDrive.Substring(0, 1)
+    Start-Tool 'Оптимизация диска' 'powershell.exe' ('-NoProfile -NoExit -Command "Optimize-Volume -DriveLetter ' + $letter + ' -Verbose"')
+}
+Add-MaintButton 'Показать состояние дисков (SMART)' 'Статус здоровья физических дисков.' {
+    Start-Bg -Title 'Читаю состояние дисков...' -Work {
+        param($Req)
+        Write-Log 'Состояние дисков:'
+        try {
+            $n = 0
+            foreach ($d in @(Get-PhysicalDisk -ErrorAction Stop)) {
+                $n++
+                Write-Log ('  {0}: {1}, {2}, здоровье: {3}, состояние: {4}' -f $d.FriendlyName, $d.MediaType, (Format-Size $d.Size), $d.HealthStatus, $d.OperationalStatus)
+            }
+            if ($n -eq 0) { Write-Log '  физические диски не найдены' }
+        } catch { Write-Log ('  не удалось получить: ' + $_.Exception.Message) }
+    }
+}
+Add-MaintButton 'Проверить оперативную память (mdsched)' 'Встроенная диагностика ОЗУ, работает при перезагрузке.' {
+    Start-Tool 'Диагностика памяти Windows' 'mdsched.exe'
+}
+Add-MaintHeader 'Проводник и интерфейс'
+Add-MaintButton 'Перезапустить Проводник' 'Если панель задач или меню «зависли».' {
+    Restart-Explorer
+    Write-Log 'Проводник перезапущен.'
+}
+Add-MaintButton 'Сбросить кэш значков и эскизов' 'Лечит «битые» иконки. Проводник перезапустится.' {
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    $cnt = 0
+    $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer'
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*cache_*.db' -Force -ErrorAction SilentlyContinue)) {
+        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $cnt++ } catch {}
+    }
+    # оболочку Windows перезапускает сама (от имени пользователя), ждём до 5 секунд
+    for ($i = 0; $i -lt 25; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { break }
+    }
+    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process -FilePath 'explorer.exe' }
+    Write-Log ('Удалено файлов кэша: ' + $cnt + '. Проводник перезапущен.')
+}
+Add-MaintButton 'Сбросить кэш Microsoft Store' 'Если Магазин не открывается или не скачивает приложения.' {
+    Start-Tool 'Сброс кэша Microsoft Store (откроется окно Магазина)' 'wsreset.exe'
+}
+Add-MaintHeader 'Сеть'
+Add-MaintButton 'Сбросить кэш DNS' 'Помогает, если сайты не открываются после смены сети.' {
+    $ok = $false
+    $out = ''
+    try {
+        $out = (& ipconfig.exe /flushdns 2>&1 | Out-String).Trim()
+        $ok = ($LASTEXITCODE -eq 0)
+    } catch { $out = $_.Exception.Message }
+    if (-not $ok) {
+        try { Clear-DnsClientCache -ErrorAction Stop; $ok = $true; $out = 'Выполнено через Clear-DnsClientCache.' }
+        catch { if (-not $out) { $out = $_.Exception.Message } }
+    }
+    foreach ($ln in ($out -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
+    if ($ok) {
+        Write-Log 'Кэш DNS сброшен.'
+    } else {
+        Write-Log 'Не удалось сбросить кэш DNS. Проверьте, что служба «DNS-клиент» (Dnscache) запущена.'
+    }
+}
+Add-MaintButton 'DNS: Cloudflare (1.1.1.1)' 'Часто быстрее и стабильнее DNS провайдера. Для активных адаптеров.' { Set-DnsServers @('1.1.1.1', '1.0.0.1') 'Cloudflare' }
+Add-MaintButton 'DNS: Google (8.8.8.8)' 'Альтернатива Cloudflare.' { Set-DnsServers @('8.8.8.8', '8.8.4.4') 'Google' }
+Add-MaintButton 'DNS: автоматически (сброс)' 'Вернуть DNS, выдаваемые роутером.' { Set-DnsServers $null 'автоматически' }
+Add-MaintButton 'Сбросить сетевой стек (Winsock + IP)' 'При проблемах с сетью. Потребуется перезагрузка.' {
+    if (Ask-Yes 'Сбросить Winsock и параметры TCP/IP? После этого нужна перезагрузка.') {
+        Start-Bg -Title 'Сбрасываю сетевой стек...' -Work {
+            param($Req)
+            $ok = $true
+            foreach ($cmd in @(@('winsock', 'reset'), @('int', 'ip', 'reset'))) {
+                $o = ''
+                try { $o = (& netsh.exe @cmd 2>&1 | Out-String).Trim() } catch { $o = $_.Exception.Message }
+                if ($LASTEXITCODE -ne 0) { $ok = $false }
+                foreach ($ln in ($o -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
+            }
+            try { Clear-DnsClientCache -ErrorAction Stop } catch { & ipconfig.exe /flushdns | Out-Null }
+            if ($ok) { Write-Log 'Сетевой стек сброшен. Перезагрузите компьютер.' }
+            else { Write-Log 'Часть команд завершилась с ошибкой (см. выше). Перезагрузите компьютер и повторите при необходимости.' }
+            $Sync.Result = $ok
+        }
+    }
+}
+Add-MaintHeader 'Информация'
+Add-MaintButton 'Сводка по системе' 'ОЗУ, свободное место, время работы.' {
+    Start-Bg -Title 'Собираю сводку...' -Work {
+        param($Req)
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem
+            Write-Log ('Система: ' + $os.Caption + ' (сборка ' + $os.BuildNumber + ')')
+            Write-Log ('ОЗУ: свободно ' + (Format-Size ($os.FreePhysicalMemory * 1KB)) + ' из ' + (Format-Size ($os.TotalVisibleMemorySize * 1KB)))
+            foreach ($dk in @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')) {
+                Write-Log ('Диск {0} свободно {1} из {2}' -f $dk.DeviceID, (Format-Size $dk.FreeSpace), (Format-Size $dk.Size))
+            }
+            $up = (Get-Date) - $os.LastBootUpTime
+            Write-Log ('Время работы: {0} д {1} ч {2} мин' -f $up.Days, $up.Hours, $up.Minutes)
+        } catch { Write-Log ('Ошибка: ' + $_.Exception.Message) }
+    }
+}
+Add-MaintButton 'Время последних загрузок Windows' 'Берётся из журнала Diagnostics-Performance.' {
+    Start-Bg -Title 'Читаю журнал загрузок...' -Work {
+        param($Req)
+        $n = 0
+        try {
+            $evs = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-Diagnostics-Performance/Operational'; Id = 100 } -MaxEvents 5 -ErrorAction Stop)
+            foreach ($ev in $evs) {
+                $x = [xml]$ev.ToXml()
+                $bt = ($x.Event.EventData.Data | Where-Object { $_.Name -eq 'BootTime' }).'#text'
+                if ($bt) {
+                    Write-Log ('Загрузка {0}: {1:N1} с' -f $ev.TimeCreated.ToString('yyyy-MM-dd HH:mm'), ([double]$bt / 1000))
+                    $n++
+                }
+            }
+        } catch {}
+        if ($n -eq 0) { Write-Log 'Данных о времени загрузки в журнале нет (журнал отключён или пуст).' }
+        $Sync.Result = $n
+    }
+}
+Add-MaintButton 'Отчёт об энергопотреблении (powercfg /energy)' 'Анализ 15 секунд, отчёт откроется в браузере. Покажет, что мешает питанию.' {
+    $script:EnergyFile = Join-Path ([Environment]::GetFolderPath('Desktop')) 'energy-report.html'
+    Start-Bg -Title 'Анализирую энергопотребление (15 секунд)...' -Data @{ File = $script:EnergyFile } -Work {
+        param($Req)
+        try {
+            $o = (& powercfg.exe /energy /output $Req.File /duration 15 2>&1 | Out-String).Trim()
+            foreach ($ln in ($o -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
+        } catch { Write-Log ('Ошибка: ' + $_.Exception.Message) }
+    } -OnDone {
+        if (Test-Path -LiteralPath $script:EnergyFile) {
+            Write-Log ('Отчёт сохранён на рабочем столе: ' + $script:EnergyFile)
+            Start-Process -FilePath $script:EnergyFile
+        } else { Write-Log 'Отчёт не создан (подробности выше).' }
+    }
+}
+
+# ---------- Вкладка: Советы ----------
+$tabTips = New-Page 'Советы и безопасность' 'Что даёт эффект, чего делать не стоит и как пользоваться программой безопасно.'
+$tips = New-Object System.Windows.Forms.TextBox
+$tips.Multiline = $true
+$tips.ReadOnly = $true
+$tips.ScrollBars = 'Vertical'
+$tips.Dock = 'Fill'
+$tips.BackColor = $script:Pal.Card
+$tips.BorderStyle = 'FixedSingle'
+$tips.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+$tips.Text = @'
+КАК ПОЛЬЗОВАТЬСЯ БЕЗОПАСНО
+ 1. Перед массовыми изменениями программа сама создаёт точку восстановления. Убедитесь, что защита системы включена (Свойства системы -> Защита системы).
+ 2. Начните с профиля «безопасный», перезагрузитесь, проверьте работу. Потом пробуйте «игровой», и только затем «максимум».
+ 3. Любая настройка обратима: снимите галочку и нажмите «Применить». Исходное состояние служб запоминается в C:\ProgramData\WinOptimizer\services-backup.txt.
+ 4. Журнал действий: C:\ProgramData\WinOptimizer\log.txt
+ 5. Большие обновления Windows могут вернуть часть настроек (задачи телеметрии, Memory Integrity). Откройте «Оптимизация» и «Обновить»: программа покажет текущее состояние.
+
+ПРОФИЛИ
+ - Безопасный: то, что почти всегда полезно и не снижает защиту (приватность, реклама, автозагрузка без задержки, Fast Startup, Edge в фоне и др.).
+ - Игровой: плюс игровой режим, отключение фоновой записи и оверлея, MMCSS 10%, питание «Максимальная производительность», меньше анимаций, Defender с ограничением нагрузки.
+ - Максимум: плюс спорные и тонкие настройки (MMCSS Games, сетевое дросселирование, таймер, Нейгл, 8.3-имена, USB/PCIe-питание, службы телеметрии). В профиль НЕ входят: HVCI, гибернация, геолокация, OneDrive, служба печати, поиск, сжатие памяти, HAGS.
+
+ЧТО РЕАЛЬНО ДАЁТ ЭФФЕКТ (по убыванию)
+ 1. Железо и «физика»: SSD вместо HDD; 16 ГБ ОЗУ; профиль XMP / DOCP / EXPO в BIOS (часто заметный прирост в играх); Resizable BAR; свежие драйвера видеокарты с сайта производителя; чистка от пыли и нормальные температуры (перегрев = троттлинг).
+ 2. Свободное место: держите 15–20% системного диска свободными. Страница «Диагностика» это проверит.
+ 3. Автозагрузка и фон: отключите лишнее. Это самый заметный эффект на старте. Не отключайте антивирус, звук, видеодрайверы.
+ 4. Браузер: меньше расширений и вкладок, включить «спящие вкладки».
+ 5. Один антивирус. Два конфликтуют и тормозят. Windows Defender достаточно.
+ 6. Питание: на ПК не «Экономия», на ноутбуке от сети лучше «Сбалансированный/Производительность».
+ 7. Игры: Игровой режим вкл., фоновая запись и Game Bar выкл., HAGS по поколению видеокарты.
+
+СПОРНЫЕ НАСТРОЙКИ (честно об эффекте)
+ - NetworkThrottlingIndex, MMCSS «Games», SystemResponsiveness: старые рекомендации Microsoft. Эффект на Windows 11 мал и зависит от игры; значения меньше 10 для SystemResponsiveness Windows всё равно не принимает. Безвредны, но «волшебной кнопки» нет.
+ - Алгоритм Нейгла (TcpNoDelay/TcpAckFrequency): влияет только на TCP (SSH, RDP, часть онлайн-игр). Игры на UDP не затрагиваются.
+ - GlobalTimerResolutionRequests: в Windows 11 запрос точного таймера действует только в процессе-запросчике. Значение 1 возвращает глобальное поведение. Может убрать микрофризы, повышает расход энергии.
+ - HAGS: небольшой выигрыш на современных GPU (RTX 30+/RX 6000+) с новыми драйверами, на старых GTX 10/16 и RX 5000 может ухудшать кадры.
+ - Сжатие памяти: при 16 ГБ и более можно выключить, при 8 ГБ оставьте. Не ожидайте чудес.
+ - Отключение службы SysMain и поиска Windows: на SSD пользы мало, поиск замедлится. В программе помечено «Спорно» и не входит в профили.
+ - Целостность памяти (HVCI/VBS): по независимым тестам отключение даёт единицы процентов FPS на процессорно-зависимых играх (в отдельных случаях больше), но снижает защиту ядра. Для Valorant (Vanguard) HVCI обязательна. По сообщениям прессы, с октября 2026 Windows начала включать эту функцию на подходящих ПК автоматически. Если отключите, проверьте после обновлений, не включилась ли она снова.
+
+ЧТО НЕ СТОИТ ДЕЛАТЬ (и поэтому в программе этого нет или помечено)
+ - Не отключайте Microsoft Defender без установки другого антивируса.
+ - Не отключайте Центр обновления Windows. Ставьте паузу, но не ломайте службу.
+ - Не отключайте службы «списком из интернета»: у них есть неочевидные зависимости. Здесь только небольшой проверенный список, и состояние каждой запоминается для отката.
+ - Не отключайте контроль учётных записей (UAC). В вашем исходном .bat это было, здесь я намеренно убрал.
+ - Не очищайте папку Prefetch: она ускоряет запуск программ.
+ - Не удаляйте вручную DriverStore, WinSxS, Installer, System Volume Information. Для WinSxS есть кнопка «Очистить хранилище компонентов» (DISM).
+ - Не пользуйтесь «обновлялками драйверов». Драйверы берите из Центра обновления и с сайта производителя.
+ - Не запускайте «оптимизаторы в один клик», код которых вы не читали. Этот скрипт открытый.
+
+КРУПНЫЕ ФАЙЛЫ И ДУБЛИКАТЫ
+ - Файлы удаляются только в Корзину, их можно вернуть. Системные папки (Windows, Program Files) не сканируются.
+ - В каждом наборе дубликатов программа всегда оставляет хотя бы одну копию.
+ - Перед удалением проверьте, не используются ли файлы программами (папки игр, проекты, библиотеки).
+
+ПОЛЕЗНЫЕ ПРИВЫЧКИ
+ - Раз в месяц: «Диагностика», проверка здоровья дисков, очистка мусора.
+ - Раз в пару недель перезагружайте ПК.
+ - Сохраните ключ восстановления BitLocker / шифрования устройства (account.microsoft.com/devices/recoverykey).
+ - Полный образ диска (Hasleo, AOMEI, Veeam) единственное, что защищает от всего.
+ - Для разработчиков: Dev Drive (ReFS) с режимом производительности Defender ускоряет сборки, и Microsoft считает его безопаснее исключений папок.
+
+ИСТОЧНИКИ ИССЛЕДОВАНИЯ: TweakTown (Windows 11 Tweaking Guide 2026); Microsoft Learn (fsutil, MMCSS, Defender performance mode); Tom's Hardware, PCWorld, Neowin, MakeUseOf (VBS/HVCI и Memory Integrity); Riot Games (требования Vanguard); руководства по службам, задачам телеметрии, таймеру и сети (WindowsForum, XDA, Win11Debloat); ваши файлы «Оптимизация системы», «Удаление мусорного ПО», «Настройка Проводника».
+'@
+$tabTips.Controls.Add($tips)
+
+# ==========================================================================
+#  НОВОЕ: поиск файлов (крупные файлы, дубликаты)
+# ==========================================================================
+$script:ProtectedRoots = @($env:windir, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:SystemDrive '$Recycle.Bin'), (Join-Path $env:SystemDrive 'System Volume Information')) | Where-Object { $_ }
+$script:SkipNames = @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys')
+
+function Test-Protected([string]$path) {
+    $pp = $path.TrimEnd('\') + '\'
+    foreach ($r in $script:ProtectedRoots) {
+        $rr = ([string]$r).TrimEnd('\') + '\'
+        if ($pp.StartsWith($rr, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+function Find-Files([string]$root, [long]$minBytes) {
+    $result = New-Object System.Collections.Generic.List[object]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($root)
+    $n = 0
+    while ($stack.Count -gt 0) {
+        if ($script:Sync.Cancel) { break }
+        $dir = $stack.Pop()
+        $n++
+        if (($n % 25) -eq 0) { $script:Sync.Progress = 'Папок просмотрено: ' + $n + ', найдено файлов: ' + $result.Count }
+        try {
+            $di = New-Object System.IO.DirectoryInfo($dir)
+            foreach ($f in $di.GetFiles()) {
+                if ($f.Length -ge $minBytes -and ($script:SkipNames -notcontains $f.Name)) { $result.Add($f) }
+            }
+            foreach ($d in $di.GetDirectories()) {
+                if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (Test-Protected $d.FullName) { continue }
+                $stack.Push($d.FullName)
+            }
+        } catch {}
+    }
+    $script:Sync.Progress = 'Папок просмотрено: ' + $n + ', найдено файлов: ' + $result.Count
+    return , $result
+}
+function Get-HashOf([string]$path, [long]$limit = 0) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite, 1048576)
+        try {
+            $buf = New-Object byte[] 1048576
+            $total = [long]0
+            while ($true) {
+                $r = $fs.Read($buf, 0, $buf.Length)
+                if ($r -le 0) { break }
+                if ($limit -gt 0 -and ($total + $r) -gt $limit) { $r = [int]($limit - $total) }
+                [void]$sha.TransformBlock($buf, 0, $r, $null, 0)
+                $total += $r
+                if ($limit -gt 0 -and $total -ge $limit) { break }
+                if ($script:Sync.Cancel) { return $null }
+            }
+            [void]$sha.TransformFinalBlock($buf, 0, 0)
+            return [BitConverter]::ToString($sha.Hash)
+        } finally { $fs.Dispose() }
+    } catch { return $null } finally { $sha.Dispose() }
+}
+
+function Send-ToRecycle([string]$path) {
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)
+}
+
+function Pick-Folder($textBox) {
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.SelectedPath = $textBox.Text
+    if ($dlg.ShowDialog() -eq 'OK') { $textBox.Text = $dlg.SelectedPath }
+}
+
+function New-Lbl([string]$text) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.Text = $text
+    $l.ForeColor = $script:Pal.Muted
+    $l.Margin = New-Object System.Windows.Forms.Padding(2, 11, 8, 0)
+    return $l
+}
+# ---------- Страница: Крупные файлы ----------
+$pgLarge = New-Page 'Крупные файлы' 'Самые большие файлы в выбранной папке. Системные папки (Windows, Program Files) пропускаются. Удаление только в Корзину, их можно вернуть.'
+$lvL = New-List $true
+Add-Col $lvL 'Размер' 100
+Add-Col $lvL 'Изменён' 130
+Add-Col $lvL 'Путь' 600
+$barL2 = New-TopBar
+$barL1 = New-TopBar
+$txtLf = New-Object System.Windows.Forms.TextBox
+$txtLf.Width = 250
+$txtLf.Margin = New-Object System.Windows.Forms.Padding(4, 8, 4, 0)
+$txtLf.Text = $env:USERPROFILE
+$btnLfBrowse = New-Btn 'Обзор...' 80
+$nudLf = New-Object System.Windows.Forms.NumericUpDown
+$nudLf.Minimum = 1; $nudLf.Maximum = 1000000; $nudLf.Value = 500; $nudLf.Width = 70
+$nudLf.Margin = New-Object System.Windows.Forms.Padding(4, 8, 4, 0)
+$btnLfFind = New-Btn 'Найти' 90 'primary'
+$barL1.Controls.AddRange(@((New-Lbl 'Папка:'), $txtLf, $btnLfBrowse, (New-Lbl 'не меньше, МБ:'), $nudLf, $btnLfFind))
+$btnLfShow = New-Btn 'Показать в папке' 150
+$btnLfDel = New-Btn 'В Корзину отмеченные' 190 'danger'
+$lblLfStat = New-Lbl ''
+$barL2.Controls.AddRange(@($btnLfShow, $btnLfDel, $lblLfStat))
+$pgLarge.Controls.Add($lvL)
+$pgLarge.Controls.Add($barL2)
+$pgLarge.Controls.Add($barL1)
+
+$btnLfBrowse.Add_Click({ Pick-Folder $txtLf })
+$btnLfFind.Add_Click({ Invoke-LargeSearch })
+$btnLfDel.Add_Click({ Remove-LargeSelected })
+$btnLfShow.Add_Click({
+    if ($lvL.SelectedItems.Count -gt 0) {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $lvL.SelectedItems[0].Tag.Path + '"')
+    }
+})
+
+# ---------- Страница: Дубликаты ----------
+$pgDup = New-Page 'Дубликаты файлов' 'Находит файлы с одинаковым содержимым (по размеру и SHA-256). В каждом наборе остаётся хотя бы одна копия. Удаление только в Корзину.'
+$lvD = New-List $true
+$lvD.ShowGroups = $true
+Add-Col $lvD 'Имя' 230
+Add-Col $lvD 'Размер' 90
+Add-Col $lvD 'Изменён' 130
+Add-Col $lvD 'Папка' 420
+$barD2 = New-TopBar
+$barD1 = New-TopBar
+$txtDup = New-Object System.Windows.Forms.TextBox
+$txtDup.Width = 250
+$txtDup.Margin = New-Object System.Windows.Forms.Padding(4, 8, 4, 0)
+$txtDup.Text = $env:USERPROFILE
+$btnDupBrowse = New-Btn 'Обзор...' 80
+$nudDup = New-Object System.Windows.Forms.NumericUpDown
+$nudDup.Minimum = 1; $nudDup.Maximum = 100000; $nudDup.Value = 1; $nudDup.Width = 70
+$nudDup.Margin = New-Object System.Windows.Forms.Padding(4, 8, 4, 0)
+$btnDupFind = New-Btn 'Найти' 90 'primary'
+$barD1.Controls.AddRange(@((New-Lbl 'Папка:'), $txtDup, $btnDupBrowse, (New-Lbl 'не меньше, МБ:'), $nudDup, $btnDupFind))
+$btnDupAuto = New-Btn 'Оставить самые старые' 170
+$btnDupNone = New-Btn 'Снять отметки' 120
+$btnDupDel = New-Btn 'В Корзину отмеченные' 190 'danger'
+$btnDupShow = New-Btn 'Показать в папке' 140
+$lblDupStat = New-Lbl ''
+$barD2.Controls.AddRange(@($btnDupAuto, $btnDupNone, $btnDupDel, $btnDupShow))
+$barD3 = New-TopBar
+$barD3.Height = 38
+$barD3.Controls.Add($lblDupStat)
+$pgDup.Controls.Add($lvD)
+$pgDup.Controls.Add($barD3)
+$pgDup.Controls.Add($barD2)
+$pgDup.Controls.Add($barD1)
+
+$btnDupBrowse.Add_Click({ Pick-Folder $txtDup })
+$btnDupFind.Add_Click({ Invoke-DupSearch })
+$btnDupAuto.Add_Click({ foreach ($it in $lvD.Items) { $it.Checked = (-not $it.Tag.Keep) } })
+$btnDupNone.Add_Click({ foreach ($it in $lvD.Items) { $it.Checked = $false } })
+$btnDupDel.Add_Click({ Remove-DupSelected })
+$btnDupShow.Add_Click({
+    if ($lvD.SelectedItems.Count -gt 0) {
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $lvD.SelectedItems[0].Tag.Path + '"')
+    }
+})
+
+# ---------- Страница: Главная ----------
+$pgHome = New-Page 'Главная' 'Состояние компьютера и быстрые действия. Начните с диагностики или с профиля «безопасный».'
+
+function New-Card {
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Dock = 'Fill'
+    $p.BackColor = $script:Pal.Back
+    $p.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+    $p.Padding = New-Object System.Windows.Forms.Padding(18, 14, 18, 14)
+    try { $p.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($p, $true, $null) } catch {}
+    $p.Tag = @{ H = 0.0 }
+    [void]$script:Cards.Add($p)
+    $p.Add_Paint({
+        param($sender, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $path = New-RoundPath 0.5 0.5 ($sender.Width - 2) ($sender.Height - 2) 12
+        $br = New-Object System.Drawing.SolidBrush((Blend-Color $script:Pal.Card $script:Pal.BtnHover (0.45 * [double]$sender.Tag.H)))
+        $g.FillPath($br, $path)
+        $br.Dispose()
+        $pen = New-Object System.Drawing.Pen((Blend-Color $script:Pal.Line $script:Pal.Accent ([double]$sender.Tag.H)), 1)
+        $g.DrawPath($pen, $path)
+        $pen.Dispose()
+        $path.Dispose()
+    })
+    return $p
+}
+function New-CardLabel([string]$text, [string]$kind) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Dock = 'Top'
+    $l.Text = $text
+    $l.AutoSize = $false
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    switch ($kind) {
+        'title' { $l.Height = 22; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9.5) }
+        'value' { $l.Height = 40; $l.ForeColor = $script:Pal.Text; $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 17) }
+        'sub'   { $l.Height = 24; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9) }
+        'head'  { $l.Height = 30; $l.ForeColor = $script:Pal.Text; $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 11) }
+        'desc'  { $l.Height = 48; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9.5) }
+    }
+    return $l
+}
+function Update-Meter($m) {
+    $pct = [Math]::Min(100.0, [Math]::Max(0.0, [double]$m.Tag.Pct))
+    $m.Tag.Fill.Width = [int]($m.Width * $pct / 100.0)
+}
+function Set-Meter($m, [double]$pct) {
+    $m.Tag.Target = $pct
+    if ($pct -ge 90) { $m.Tag.Fill.BackColor = $script:Pal.Bad }
+    elseif ($pct -ge 75) { $m.Tag.Fill.BackColor = $script:Pal.Warn }
+    else { $m.Tag.Fill.BackColor = $script:Pal.Ok }
+    if (-not $script:FxAnim) { $m.Tag.Pct = $pct; Update-Meter $m }
+}
+function New-Meter {
+    $m = New-Object System.Windows.Forms.Panel
+    $m.Dock = 'Top'
+    $m.Height = 10
+    $m.BackColor = $script:Pal.Track
+    $fill = New-Object System.Windows.Forms.Panel
+    $fill.Dock = 'Left'
+    $fill.Width = 0
+    $fill.BackColor = $script:Pal.Ok
+    $m.Controls.Add($fill)
+    $m.Tag = @{ Fill = $fill; Pct = 0.0; Target = 0.0 }
+    [void]$script:Meters.Add($m)
+    $m.Add_Resize({ param($sender, $e) Update-Meter $sender })
+    return $m
+}
+function New-ThreeColumns([int]$height) {
+    $t = New-Object System.Windows.Forms.TableLayoutPanel
+    $t.Dock = 'Top'
+    $t.Height = $height
+    $t.ColumnCount = 3
+    $t.RowCount = 1
+    for ($i = 0; $i -lt 3; $i++) { [void]$t.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 33.333))) }
+    [void]$t.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 100)))
+    return $t
+}
+
+# --- метрики ---
+$mRamCard = New-Card
+$mRam = New-Meter
+$subRam = New-CardLabel '' 'sub'
+$valRam = New-CardLabel '—' 'value'
+$ttlRam = New-CardLabel 'Оперативная память' 'title'
+$mRamCard.Controls.AddRange(@($mRam, $subRam, $valRam, $ttlRam))
+
+$mDiskCard = New-Card
+$mDisk = New-Meter
+$subDisk = New-CardLabel '' 'sub'
+$valDisk = New-CardLabel '—' 'value'
+$ttlDisk = New-CardLabel ('Системный диск ' + $env:SystemDrive) 'title'
+$mDiskCard.Controls.AddRange(@($mDisk, $subDisk, $valDisk, $ttlDisk))
+
+$mUpCard = New-Card
+$mUpCard.Margin = New-Object System.Windows.Forms.Padding(0)
+$subUp = New-CardLabel '' 'sub'
+$valUp = New-CardLabel '—' 'value'
+$ttlUp = New-CardLabel 'Без перезагрузки' 'title'
+$mUpCard.Controls.AddRange(@($subUp, $valUp, $ttlUp))
+
+$tlpMetrics = New-ThreeColumns 132
+$tlpMetrics.Controls.Add($mRamCard, 0, 0)
+$tlpMetrics.Controls.Add($mDiskCard, 1, 0)
+$tlpMetrics.Controls.Add($mUpCard, 2, 0)
+
+# --- быстрые действия ---
+function New-ActionCard([string]$title, [string]$desc, $button) {
+    $c = New-Card
+    $button.Dock = 'Bottom'
+    $button.Height = 36
+    $button.Margin = New-Object System.Windows.Forms.Padding(0)
+    $c.Controls.Add($button)
+    $c.Controls.Add((New-CardLabel $desc 'desc'))
+    $c.Controls.Add((New-CardLabel $title 'head'))
+    return $c
+}
+$btnQClean = New-Btn 'Быстрая очистка' 200 'primary'
+$btnQOpt = New-Btn 'Безопасный профиль' 200 'default'
+$btnQRP = New-Btn 'Создать точку восстановления' 200 'default'
+$cardA1 = New-ActionCard 'Очистка мусора' 'Сканирует временные файлы и кэши и предлагает очистить отмеченное.' $btnQClean
+$cardA2 = New-ActionCard 'Оптимизация' 'Отмечает безопасные настройки. Вы просматриваете список и применяете сами.' $btnQOpt
+$cardA3 = New-ActionCard 'Страховка' 'Точка восстановления Windows, чтобы можно было откатить любые изменения.' $btnQRP
+$cardA3.Margin = New-Object System.Windows.Forms.Padding(0)
+$tlpActions = New-ThreeColumns 150
+$tlpActions.Controls.Add($cardA1, 0, 0)
+$tlpActions.Controls.Add($cardA2, 1, 0)
+$tlpActions.Controls.Add($cardA3, 2, 0)
+
+$homeBody = New-Object System.Windows.Forms.Panel
+$homeBody.Dock = 'Fill'
+$homeBody.AutoScroll = $true
+$homeBody.AutoScrollMinSize = New-Object System.Drawing.Size(0, 792)
+$headActions = New-CardLabel 'Быстрые действия' 'head'
+$headMetrics = New-CardLabel 'Состояние системы' 'head'
+$spacer = New-Object System.Windows.Forms.Panel
+$spacer.Dock = 'Top'
+$spacer.Height = 14
+
+# --- переключатели: тема, анимации, звуки ---
+function New-RowLabel([string]$text, [int]$x, [int]$y, [bool]$strong) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.Text = $text
+    $l.Location = New-Object System.Drawing.Point($x, $y)
+    if ($strong) {
+        $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 11)
+        $l.ForeColor = $script:Pal.Text
+    } else {
+        $l.ForeColor = $script:Pal.Muted
+        $l.Cursor = [System.Windows.Forms.Cursors]::Hand
+    }
+    return $l
+}
+$themeRow = New-Object System.Windows.Forms.Panel
+$themeRow.Dock = 'Top'
+$themeRow.Height = 44
+$lblTheme = New-RowLabel 'Тема оформления' 0 10 $true
+$lblThLight = New-RowLabel '☀ Светлая' 170 12 $false
+$themeSwitch = New-Switch $false { param($on) if ($on) { Set-ThemeMode 'dark' } else { Set-ThemeMode 'light' } }
+$themeSwitch.Location = New-Object System.Drawing.Point(262, 10)
+$lblThDark = New-RowLabel '☾ Тёмная' 322 12 $false
+$lblThLight.Add_Click({ if ($script:ThemeName -ne 'light') { Play-Sound 'toggle' }; Set-ThemeMode 'light' })
+$lblThDark.Add_Click({ if ($script:ThemeName -ne 'dark') { Play-Sound 'toggle' }; Set-ThemeMode 'dark' })
+$themeRow.Controls.AddRange(@($lblTheme, $lblThLight, $themeSwitch, $lblThDark))
+
+$fxRow = New-Object System.Windows.Forms.Panel
+$fxRow.Dock = 'Top'
+$fxRow.Height = 44
+$lblFx = New-RowLabel 'Эффекты' 0 10 $true
+$lblAnim = New-RowLabel 'Анимации' 170 12 $false
+$swAnim = New-Switch $true { param($on) Set-FxAnim $on }
+$swAnim.Location = New-Object System.Drawing.Point(262, 10)
+$lblSnd = New-RowLabel 'Звуки' 338 12 $false
+$swSnd = New-Switch $true { param($on) Set-FxSound $on }
+$swSnd.Location = New-Object System.Drawing.Point(400, 10)
+$lblAnim.Add_Click({ Play-Sound 'toggle'; Set-SwitchState $script:swAnim (-not $script:swAnim.Tag.On); Set-FxAnim ([bool]$script:swAnim.Tag.On) })
+$lblSnd.Add_Click({ Play-Sound 'toggle'; Set-SwitchState $script:swSnd (-not $script:swSnd.Tag.On); Set-FxSound ([bool]$script:swSnd.Tag.On) })
+$fxRow.Controls.AddRange(@($lblFx, $lblAnim, $swAnim, $lblSnd, $swSnd))
+# --- баннер-призыв (в стиле программы-образца) ---
+function New-Spacer([int]$h) {
+    $sp = New-Object System.Windows.Forms.Panel
+    $sp.Dock = 'Top'
+    $sp.Height = $h
+    return $sp
+}
+$hero = New-Object System.Windows.Forms.Panel
+$hero.Dock = 'Top'
+$hero.Height = 158
+$hero.BackColor = $script:Pal.Back
+try { $hero.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($hero, $true, $null) } catch {}
+$hero.Add_Paint({
+    param($sender, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $path = New-RoundPath 0.5 0.5 ($sender.Width - 2) ($sender.Height - 2) 16
+    $lg = New-Object System.Drawing.Drawing2D.LinearGradientBrush($sender.ClientRectangle, $script:Pal.HeroA, $script:Pal.HeroB, 0.0)
+    $g.FillPath($lg, $path)
+    $lg.Dispose()
+    if ($script:FxAnim) {
+        # медленный блик, плывущий слева направо
+        $ph = ($script:FxClock.Elapsed.TotalSeconds / 11.0) % 1.0
+        $cx = [double]$sender.Width * (0.10 + 0.80 * (0.5 - 0.5 * [Math]::Cos(2.0 * [Math]::PI * $ph)))
+        $cy = [double]$sender.Height * 0.50
+        $rw = [double]$sender.Width * 0.34
+        $rh = [double]$sender.Height * 0.95
+        $gp2 = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $gp2.AddEllipse([single]($cx - $rw), [single]($cy - $rh), [single](2.0 * $rw), [single](2.0 * $rh))
+        $pg = New-Object System.Drawing.Drawing2D.PathGradientBrush($gp2)
+        $pg.CenterColor = [System.Drawing.Color]::FromArgb(40, $script:Pal.Accent)
+        $pg.SurroundColors = [System.Drawing.Color[]]@([System.Drawing.Color]::FromArgb(0, $script:Pal.Accent))
+        $g.SetClip($path)
+        $g.FillPath($pg, $gp2)
+        $g.ResetClip()
+        $pg.Dispose()
+        $gp2.Dispose()
+    }
+    $pen = New-Object System.Drawing.Pen($script:Pal.Line, 1)
+    $g.DrawPath($pen, $path)
+    $pen.Dispose()
+    $path.Dispose()
+})
+$heroTitle = New-Object System.Windows.Forms.Label
+$heroTitle.AutoSize = $true
+$heroTitle.BackColor = [System.Drawing.Color]::Transparent
+$heroTitle.Text = 'Оптимизируйте Windows одним запуском'
+$heroTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 18)
+$heroTitle.ForeColor = $script:Pal.Text
+$heroTitle.Location = New-Object System.Drawing.Point(28, 20)
+$heroSub = New-Object System.Windows.Forms.Label
+$heroSub.AutoSize = $false
+$heroSub.BackColor = [System.Drawing.Color]::Transparent
+$heroSub.Text = 'Безопасный профиль: приватность, реклама, автозагрузка и лишние службы без снижения защиты системы. Перед применением вы увидите список изменений и точку восстановления.'
+$heroSub.ForeColor = $script:Pal.Muted
+$heroSub.Location = New-Object System.Drawing.Point(30, 62)
+$heroSub.Size = New-Object System.Drawing.Size(640, 44)
+$btnHero = New-Btn 'Запустить безопасную оптимизацию' 300 'primary'
+$btnHero.Size = New-Object System.Drawing.Size(300, 40)
+$btnHero.Location = New-Object System.Drawing.Point(30, 110)
+$hero.Controls.AddRange(@($heroTitle, $heroSub, $btnHero))
+$headSettings = New-CardLabel 'Оформление и эффекты' 'head'
+
+# --- карточка «Умный анализ ПК» ---
+$smartCard = New-Card
+$smartCard.Dock = 'Top'
+$smartCard.Height = 110
+$smartCard.Margin = New-Object System.Windows.Forms.Padding(0)
+$btnSmart = New-Btn 'Анализировать компьютер' 250 'primary'
+$btnSmart.Size = New-Object System.Drawing.Size(250, 40)
+$btnSmart.Location = New-Object System.Drawing.Point(12, 30)
+$smartWrap = New-Object System.Windows.Forms.Panel
+$smartWrap.Dock = 'Right'
+$smartWrap.Width = 280
+$smartWrap.BackColor = [System.Drawing.Color]::Transparent
+$smartWrap.Controls.Add($btnSmart)
+$smartCard.Controls.Add((New-CardLabel 'Определяет железо, замеряет нагрузку (в том числе во время игры) и сама подбирает настройки, которые лучше подойдут именно вашему компьютеру. Ничего не меняется без вашего подтверждения.' 'desc'))
+$smartCard.Controls.Add((New-CardLabel 'Умный анализ ПК и подбор настроек' 'head'))
+$smartCard.Controls.Add($smartWrap)
+# порядок сверху вниз (последний добавленный элемент оказывается сверху)
+$homeBody.Controls.Add($fxRow)
+$homeBody.Controls.Add($themeRow)
+$homeBody.Controls.Add($headSettings)
+$homeBody.Controls.Add((New-Spacer 10))
+$homeBody.Controls.Add($tlpActions)
+$homeBody.Controls.Add($headActions)
+$homeBody.Controls.Add((New-Spacer 10))
+$homeBody.Controls.Add($tlpMetrics)
+$homeBody.Controls.Add($headMetrics)
+$homeBody.Controls.Add((New-Spacer 12))
+$homeBody.Controls.Add($smartCard)
+$homeBody.Controls.Add((New-Spacer 14))
+$homeBody.Controls.Add($hero)
+$pgHome.Controls.Add($homeBody)
+
+function Start-QuickOptimize {
+    Go-Page 'Оптимизация системы'
+    if ($lvT.Items.Count -eq 0) { Show-Msg 'Подождите несколько секунд: идёт проверка текущих настроек.'; return }
+    Select-Profile 1
+    Apply-Tweaks
+}
+$btnHero.Add_Click({ Start-QuickOptimize })
+$btnSmart.Add_Click({ Go-Page 'Анализ ПК'; Start-Analysis })
+$btnQClean.Add_Click({
+    Go-Page 'Очистка мусора'
+    $script:ScanThenClean = $true
+    Invoke-Scan
+})
+$btnQOpt.Add_Click({
+    Go-Page 'Оптимизация системы'
+    Select-Profile 1
+    Show-Msg 'Отмечен безопасный профиль. Просмотрите список и нажмите «Применить изменения».'
+})
+$btnQRP.Add_Click({
+    Start-RestorePointBg ('Оптимизатор Windows (вручную) ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
+})
+
+# ---------- Страница: Диагностика ----------
+$pgDiag = New-Page 'Диагностика' 'Проверяет факторы, которые чаще всего тормозят ПК: место на диске, ОЗУ, тип диска, автозагрузка, питание, защита, драйверы, перезагрузка. Программа ничего не меняет.'
+$lvG = New-List $false
+Add-Col $lvG 'Проверка' 230
+Add-Col $lvG 'Результат' 300
+Add-Col $lvG 'Что делать' 400
+$barG = New-TopBar
+$btnDiag = New-Btn 'Проверить компьютер' 200 'primary'
+$lblDiag = New-Lbl ''
+$barG.Controls.AddRange(@($btnDiag, $lblDiag))
+$pgDiag.Controls.Add($lvG)
+$pgDiag.Controls.Add($barG)
+
+
+function Get-DiagRows {
+    $rows = New-Object System.Collections.ArrayList
+    function Add-Diag([string]$name, [string]$state, [string]$result, [string]$advice) {
+        [void]$rows.Add([pscustomobject]@{ Name = $name; State = $state; Result = $result; Advice = $advice })
+    }
+    $letter = $env:SystemDrive.Substring(0, 1)
+
+    # 1. Свободное место
+    try {
+        $dk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $env:SystemDrive + "'")
+        $pct = 100 * [double]$dk.FreeSpace / [double]$dk.Size
+        $txt = ('свободно {0} из {1} ({2:N0}%)' -f (Format-Size $dk.FreeSpace), (Format-Size $dk.Size), $pct)
+        if ($pct -lt 8) { Add-Diag 'Свободное место на системном диске' 'bad' $txt 'Критично мало. Очистка мусора, крупные файлы, дубликаты. Желательно держать свободными 15–20%.' }
+        elseif ($pct -lt 15) { Add-Diag 'Свободное место на системном диске' 'warn' $txt 'Маловато: Windows нужно место для файла подкачки и обновлений. Запустите очистку.' }
+        else { Add-Diag 'Свободное место на системном диске' 'ok' $txt '' }
+    } catch { Add-Diag 'Свободное место на системном диске' 'info' 'не удалось определить' '' }
+
+    # 2. Тип и здоровье диска
+    try {
+        $disk = Get-Partition -DriveLetter $letter -ErrorAction Stop | Get-Disk -ErrorAction Stop
+        $pd = Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.DeviceId -eq [string]$disk.Number } | Select-Object -First 1
+        if ($pd) {
+            $media = [string]$pd.MediaType
+            $txt = $pd.FriendlyName + ', ' + $media + ', ' + (Format-Size $pd.Size)
+            if ($media -eq 'HDD') { Add-Diag 'Системный диск' 'bad' $txt 'Обычный жёсткий диск (HDD) главный тормоз Windows. Замена на SSD даёт самый заметный прирост скорости.' }
+            else { Add-Diag 'Системный диск' 'ok' $txt '' }
+            if ([string]$pd.HealthStatus -ne 'Healthy') { Add-Diag 'Здоровье диска' 'bad' ([string]$pd.HealthStatus) 'Срочно сделайте резервную копию данных и проверьте диск.' }
+            else { Add-Diag 'Здоровье диска' 'ok' 'Healthy' '' }
+        }
+    } catch { Add-Diag 'Системный диск' 'info' 'тип определить не удалось' '' }
+
+    # 3. Оперативная память
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $tot = [double]$os.TotalVisibleMemorySize * 1KB
+        $used = $tot - ([double]$os.FreePhysicalMemory * 1KB)
+        $pc = 100 * $used / $tot
+        $txt = ('занято {0} из {1} ({2:N0}%)' -f (Format-Size $used), (Format-Size $tot), $pc)
+        if ($tot -lt 7.5GB) { Add-Diag 'Оперативная память' 'warn' $txt 'Меньше 8 ГБ мало для Windows 11 и современного браузера. Рассмотрите расширение до 16 ГБ.' }
+        elseif ($pc -gt 85) { Add-Diag 'Оперативная память' 'warn' $txt 'Почти вся память занята. Закройте тяжёлые программы и вкладки браузера.' }
+        else { Add-Diag 'Оперативная память' 'ok' $txt '' }
+        $top = Get-Process -ErrorAction SilentlyContinue | Sort-Object -Property WorkingSet64 -Descending | Select-Object -First 5
+        $tl = ($top | ForEach-Object { $_.ProcessName + ' ' + (Format-Size $_.WorkingSet64) }) -join ', '
+        Add-Diag 'Больше всего памяти занимают' 'info' $tl ''
+        $up = (Get-Date) - $os.LastBootUpTime
+        if ($up.TotalDays -gt 14) { Add-Diag 'Время без перезагрузки' 'warn' ('{0:N0} дн.' -f $up.TotalDays) 'Перезагрузите ПК: это сбросит утечки памяти и применит обновления.' }
+        else { Add-Diag 'Время без перезагрузки' 'ok' ('{0} д {1} ч' -f $up.Days, $up.Hours) '' }
+        if ([int]$os.BuildNumber -lt 22000) { Add-Diag 'Версия Windows' 'warn' ($os.Caption + ' (сборка ' + $os.BuildNumber + ')') 'Windows 10 снят с поддержки 14.10.2025: без платной подписки ESU нет обновлений безопасности. Рекомендуется Windows 11.' }
+        else { Add-Diag 'Версия Windows' 'ok' ($os.Caption + ' (сборка ' + $os.BuildNumber + ')') '' }
+    } catch { Add-Diag 'Оперативная память' 'info' 'не удалось определить' '' }
+
+    # 4. Профиль памяти (XMP / EXPO)
+    try {
+        $mods = @(Get-CimInstance Win32_PhysicalMemory)
+        if ($mods.Count -gt 0) {
+            $rated = ($mods | Measure-Object -Property Speed -Maximum).Maximum
+            $conf = ($mods | Measure-Object -Property ConfiguredClockSpeed -Maximum).Maximum
+            $txt = ('модулей: {0}, паспортная скорость {1} МТ/с, работает на {2} МТ/с' -f $mods.Count, $rated, $conf)
+            if ($conf -and $rated -and ($conf + 100) -lt $rated) {
+                Add-Diag 'Скорость оперативной памяти' 'warn' $txt 'Память работает медленнее паспортной. В BIOS включите профиль XMP / DOCP / EXPO: это часто даёт заметный прирост в играх. (В ноутбуках с распаянной памятью это нормально.)'
+            } else { Add-Diag 'Скорость оперативной памяти' 'ok' $txt '' }
+        }
+    } catch {}
+
+    # 5. Автозагрузка
+    try {
+        $en = @(Get-StartupEntries | Where-Object { $_.Enabled })
+        $txt = 'включено программ: ' + $en.Count
+        if ($en.Count -gt 12) { Add-Diag 'Автозагрузка' 'warn' $txt 'Много. Это главная причина медленного старта. Откройте раздел «Автозагрузка» и отключите лишнее.' }
+        elseif ($en.Count -gt 7) { Add-Diag 'Автозагрузка' 'warn' $txt 'Стоит посмотреть список и отключить ненужное.' }
+        else { Add-Diag 'Автозагрузка' 'ok' $txt '' }
+    } catch {}
+
+    # 6. Питание
+    try {
+        $plan = ((powercfg /getactivescheme) -join ' ')
+        $hasBattery = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+        $name = if ($plan -match '\(([^)]+)\)') { $Matches[1] } else { $plan }
+        if ($plan -match '(?i)saver|Экономи') { Add-Diag 'План электропитания' 'bad' $name 'Режим экономии снижает частоты процессора. Включите «Сбалансированный» или «Высокая производительность».' }
+        elseif (-not $hasBattery -and $plan -match '(?i)balanced|Сбаланс') { Add-Diag 'План электропитания' 'info' $name 'Для настольного ПК можно выбрать «Максимальную производительность» (раздел «Оптимизация»).' }
+        else { Add-Diag 'План электропитания' 'ok' $name '' }
+    } catch {}
+
+    # 7. Антивирус
+    try {
+        $av = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop)
+        if ($av.Count -eq 0) { Add-Diag 'Антивирус' 'bad' 'не найден' 'Включите Microsoft Defender или установите другой антивирус.' }
+        else {
+            $names = ($av | ForEach-Object { $_.displayName }) -join ', '
+            $nonMs = @($av | Where-Object { $_.displayName -notmatch 'Windows Defender|Microsoft Defender' })
+            if ($av.Count -gt 1 -and $nonMs.Count -gt 1) { Add-Diag 'Антивирус' 'warn' $names 'Несколько сторонних антивирусов конфликтуют и сильно тормозят ПК. Оставьте один.' }
+            else { Add-Diag 'Антивирус' 'ok' $names '' }
+        }
+    } catch { Add-Diag 'Антивирус' 'info' 'не удалось определить' '' }
+
+    # 8. Ожидающая перезагрузка
+    try {
+        $pend = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+        if ($pend) { Add-Diag 'Ожидается перезагрузка' 'warn' 'да' 'Установлены обновления, которые применятся только после перезагрузки.' }
+        else { Add-Diag 'Ожидается перезагрузка' 'ok' 'нет' '' }
+    } catch {}
+
+    # 9. Драйвер видеокарты
+    try {
+        $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Remote|Mirror' })
+        foreach ($g in $gpus) {
+            $dd = $g.DriverDate
+            $age = if ($dd) { [int]((Get-Date) - $dd).TotalDays } else { 0 }
+            $txt = $g.Name + ', драйвер от ' + $(if ($dd) { $dd.ToString('yyyy-MM-dd') } else { '?' })
+            if ($age -gt 540) { Add-Diag 'Видеодрайвер' 'warn' $txt 'Драйвер старше 1,5 лет. Скачайте свежий на сайте NVIDIA / AMD / Intel (не из «обновлялок драйверов»).' }
+            else { Add-Diag 'Видеодрайвер' 'ok' $txt '' }
+        }
+    } catch {}
+
+    # 10. Целостность памяти (HVCI)
+    try {
+        $hv = Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'
+        if ($hv -eq 1) { Add-Diag 'Целостность памяти (HVCI)' 'info' 'включена' 'Защита ядра. Может отнимать часть FPS на процессорно-зависимых играх, но нужна для Valorant. Отключайте только осознанно (раздел «Оптимизация», «Игры и задержки»).' }
+        else { Add-Diag 'Целостность памяти (HVCI)' 'info' 'не включена или управляется системой' '' }
+    } catch {}
+
+    # 11. Температура (если доступна)
+    try {
+        $tz = @(Get-CimInstance -Namespace 'root/wmi' -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop)
+        if ($tz.Count -gt 0) {
+            $mx = ($tz | Measure-Object -Property CurrentTemperature -Maximum).Maximum
+            $c = [Math]::Round(($mx / 10) - 273.15, 1)
+            if ($c -gt 85) { Add-Diag 'Температура (зона ACPI)' 'bad' ("$c °C") 'Перегрев приводит к троттлингу. Почистите от пыли, проверьте вентиляторы и термопасту.' }
+            elseif ($c -gt 75) { Add-Diag 'Температура (зона ACPI)' 'warn' ("$c °C") 'Тепло. Проверьте охлаждение под нагрузкой (HWMonitor, Core Temp).' }
+            else { Add-Diag 'Температура (зона ACPI)' 'ok' ("$c °C") '' }
+        }
+    } catch {
+        Add-Diag 'Температура' 'info' 'Windows не отдаёт датчики' 'Проверьте температуры утилитами HWMonitor / HWiNFO: перегрев ЦП и ГП главная скрытая причина тормозов.'
+    }
+
+    return , $rows
+}
+
+# ==========================================================================
+#  АНАЛИЗ ПК: характеристики, замер нагрузки, WinSAT (выполняется в фоновом потоке)
+# ==========================================================================
+function Get-HwProfile {
+    $hw = @{ Launchers = @(); Gpus = @() }
+    $mobile = $false
+    $desktopChassis = $false
+    try {
+        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        $hw.CpuName = (([string]$cpu.Name) -replace '\s+', ' ').Trim()
+        $hw.Cores = [int]$cpu.NumberOfCores
+        $hw.Threads = [int]$cpu.NumberOfLogicalProcessors
+        $hw.MaxMHz = [int]$cpu.MaxClockSpeed
+    } catch {}
+    try {
+        $cs = Get-CimInstance Win32_ComputerSystem
+        $hw.RamGB = [Math]::Round(([double]$cs.TotalPhysicalMemory) / 1GB, 1)
+        $hw.Model = (([string]$cs.Manufacturer) + ' ' + ([string]$cs.Model)).Trim()
+        if ([int]$cs.PCSystemType -eq 2) { $mobile = $true }
+    } catch {}
+    try {
+        $enc = Get-CimInstance Win32_SystemEnclosure
+        foreach ($ct in @($enc.ChassisTypes)) {
+            if (@(8, 9, 10, 14, 30, 31, 32) -contains [int]$ct) { $mobile = $true }
+            if (@(3, 4, 5, 6, 7, 13, 15, 16, 23, 24, 35, 36) -contains [int]$ct) { $desktopChassis = $true }
+        }
+    } catch {}
+    if (-not $mobile -and -not $desktopChassis) {
+        try { if (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue) { $mobile = $true } } catch {}
+    }
+    $hw.IsLaptop = $mobile
+
+    try {
+        $mods = @(Get-CimInstance Win32_PhysicalMemory)
+        if ($mods.Count -gt 0) {
+            $hw.RamModules = $mods.Count
+            $hw.RamRated = [int](($mods | Measure-Object -Property Speed -Maximum).Maximum)
+            $hw.RamConf = [int](($mods | Measure-Object -Property ConfiguredClockSpeed -Maximum).Maximum)
+        }
+    } catch {}
+
+    # видеопамять берём из реестра (AdapterRAM в WMI обрезается на 4 ГБ)
+    $vram = @{}
+    try {
+        $classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+        foreach ($k in @(Get-ChildItem -LiteralPath $classKey -ErrorAction SilentlyContinue)) {
+            if ($k.PSChildName -notmatch '^\d{4}$') { continue }
+            $pr = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if ($pr -and $pr.DriverDesc) {
+                $mem = $pr.'HardwareInformation.qwMemorySize'
+                if ($mem -is [byte[]]) { $mem = [BitConverter]::ToUInt64($mem, 0) }
+                if ($mem) { $vram[[string]$pr.DriverDesc] = [double]$mem }
+            }
+        }
+    } catch {}
+    $gpus = New-Object System.Collections.ArrayList
+    try {
+        foreach ($v in @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)) {
+            $n = [string]$v.Name
+            if ($n -match 'Basic|Remote|Mirror|Virtual|Parsec|Citrix|DisplayLink|Meta ') { continue }
+            $mem = 0.0
+            if ($vram.ContainsKey($n)) { $mem = $vram[$n] } elseif ($v.AdapterRAM) { $mem = [double]$v.AdapterRAM }
+            $yr = 0
+            if ($v.DriverDate) { $yr = [int]$v.DriverDate.Year }
+            [void]$gpus.Add(@{ Name = $n; VramGB = [Math]::Round($mem / 1GB, 1); DriverYear = $yr; Driver = [string]$v.DriverVersion })
+        }
+    } catch {}
+    $hw.Gpus = @($gpus)
+    $hasD = $false
+    $modern = $false
+    foreach ($g in $hw.Gpus) {
+        $n = [string]$g.Name
+        if ($n -match 'NVIDIA|GeForce|Radeon RX|Radeon Pro|Radeon\(TM\) RX|Arc') { $hasD = $true }
+        if ($n -match 'RTX\s*(20|30|40|50)\d{2}|RTX\s*A\d|RX\s*(6|7|9)\d{3}|Arc.*[AB]\d{3}') { $modern = $true }
+    }
+    $hw.HasDGpu = $hasD
+    $hw.GpuModern = $modern
+
+    try {
+        $letter = $env:SystemDrive.Substring(0, 1)
+        $disk = Get-Partition -DriveLetter $letter -ErrorAction Stop | Get-Disk -ErrorAction Stop
+        $pd = Get-PhysicalDisk -ErrorAction Stop | Where-Object { $_.DeviceId -eq [string]$disk.Number } | Select-Object -First 1
+        if ($pd) {
+            $hw.DiskModel = [string]$pd.FriendlyName
+            $hw.DiskType = [string]$pd.MediaType
+            $hw.DiskBus = [string]$pd.BusType
+            $hw.DiskSizeGB = [int][Math]::Round([double]$pd.Size / 1GB, 0)
+        }
+    } catch {}
+    if ($hw.DiskBus -eq 'NVMe') { $hw.DiskKind = 'NVMe SSD' }
+    elseif ($hw.DiskType -eq 'SSD') { $hw.DiskKind = 'SSD' }
+    elseif ($hw.DiskType -eq 'HDD') { $hw.DiskKind = 'HDD' }
+    else { $hw.DiskKind = 'не определён' }
+
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem
+        $hw.OsName = [string]$os.Caption
+        $hw.OsBuild = [int]$os.BuildNumber
+    } catch {}
+    try { $hw.PowerPlan = ((powercfg /getactivescheme) -join ' ') } catch {}
+
+    $l = New-Object System.Collections.ArrayList
+    $pf86 = ${env:ProgramFiles(x86)}
+    $probe = @(
+        @('Steam', (Join-Path $pf86 'Steam\steam.exe')),
+        @('Epic Games', (Join-Path $pf86 'Epic Games\Launcher')),
+        @('Battle.net', (Join-Path $pf86 'Battle.net')),
+        @('Riot Games', (Join-Path $env:SystemDrive 'Riot Games')),
+        @('GOG Galaxy', (Join-Path $pf86 'GOG Galaxy')),
+        @('EA app', (Join-Path $env:ProgramFiles 'Electronic Arts\EA Desktop')),
+        @('Ubisoft Connect', (Join-Path $pf86 'Ubisoft\Ubisoft Game Launcher')))
+    foreach ($pr in $probe) { if ($pr[1] -and (Test-Path -LiteralPath $pr[1])) { [void]$l.Add($pr[0]) } }
+    $hw.Launchers = @($l)
+    $hw.Vanguard = [bool](Get-Service -Name vgc -ErrorAction SilentlyContinue)
+    $hv = Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled'
+    $hw.Hvci = ($hv -eq 1)
+    return $hw
+}
+
+# скорость записи на системный диск (МБ/с): файл в TEMP, удаляется сразу
+function Test-DiskWrite([int]$mb = 192) {
+    $path = Join-Path $env:TEMP ('wo_disktest_' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $speed = 0
+    try {
+        $buf = New-Object byte[] 1048576
+        (New-Object System.Random).NextBytes($buf)
+        $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576, [System.IO.FileOptions]::WriteThrough)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $done = 0
+        for ($i = 0; $i -lt $mb; $i++) {
+            if ($script:Sync.Cancel) { break }
+            $fs.Write($buf, 0, $buf.Length)
+            $done++
+        }
+        $fs.Flush($true)
+        $sw.Stop()
+        $fs.Dispose()
+        if ($done -gt 0) { $speed = [int][Math]::Round($done / [Math]::Max(0.001, $sw.Elapsed.TotalSeconds), 0) }
+    } catch {}
+    try { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } catch {}
+    return $speed
+}
+
+# наблюдение за работой компьютера (например, во время игры): процессор, видеокарта, память, диск, процессы
+# используются классы WMI Win32_PerfFormattedData_*: они не зависят от языка Windows
+function Invoke-LoadSample([int]$sec) {
+    $logical = 1
+    try { $logical = [Math]::Max(1, [int]((Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)) } catch {}
+    $cpu = New-Object System.Collections.Generic.List[double]
+    $hot = New-Object System.Collections.Generic.List[double]
+    $gpu = New-Object System.Collections.Generic.List[double]
+    $ram = New-Object System.Collections.Generic.List[double]
+    $dsk = New-Object System.Collections.Generic.List[double]
+    $dq = New-Object System.Collections.Generic.List[double]
+    $vramMax = 0.0
+    $procCpu = @{}
+    $procMem = @{}
+    $gpuProc = @{}
+    $pidName = @{}
+    $gpuOk = $true
+    $samples = 0
+    # прогрев счётчиков: первые значения WMI часто нулевые
+    for ($w = 0; $w -lt 2; $w++) {
+        try { [void](Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop | Select-Object -First 1) } catch {}
+        Start-Sleep -Milliseconds 500
+    }
+    for ($i = 1; $i -le $sec; $i++) {
+        if ($script:Sync.Cancel) { break }
+        $script:Sync.Progress = 'Мониторинг: ' + $i + ' из ' + $sec + ' с. Пользуйтесь компьютером или играйте как обычно.'
+        $t0 = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $pi = @(Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -ErrorAction Stop)
+            $tot = $pi | Where-Object { $_.Name -eq '_Total' } | Select-Object -First 1
+            if ($tot) { $cpu.Add([Math]::Min(100.0, [double]$tot.PercentProcessorUtility)) }
+            $cores = @($pi | Where-Object { $_.Name -notmatch '_Total' })
+            if ($cores.Count -gt 0) { $hot.Add([Math]::Min(100.0, [double](($cores | Measure-Object -Property PercentProcessorUtility -Maximum).Maximum))) }
+        } catch {
+            try { $lp = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; $cpu.Add([double]$lp) } catch {}
+        }
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $ram.Add(100.0 * (1.0 - ([double]$os.FreePhysicalMemory / [double]$os.TotalVisibleMemorySize)))
+        } catch {}
+        if ($gpuOk) {
+            try {
+                $ge = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction Stop)
+                $byEng = @{}
+                foreach ($e in $ge) {
+                    $nm = [string]$e.Name
+                    if ($nm -notmatch 'engtype_3D') { continue }
+                    $u = [double]$e.UtilizationPercentage
+                    $key = 'x'
+                    if ($nm -match 'luid_(0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_phys_\d+_eng_(\d+)_engtype') { $key = $Matches[1] + '|' + $Matches[2] }
+                    $byEng[$key] = [double]$byEng[$key] + $u
+                    if ($nm -match 'pid_(\d+)_') { $gp = [int]$Matches[1]; $gpuProc[$gp] = [double]$gpuProc[$gp] + $u }
+                }
+                $mx = 0.0
+                foreach ($v in $byEng.Values) { if ([double]$v -gt $mx) { $mx = [double]$v } }
+                $gpu.Add([Math]::Min(100.0, $mx))
+                try {
+                    $gm = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop)
+                    foreach ($m in $gm) { $du = [double]$m.DedicatedUsage / 1GB; if ($du -gt $vramMax) { $vramMax = $du } }
+                } catch {}
+            } catch { $gpuOk = $false }
+        }
+        try {
+            $pd = Get-CimInstance Win32_PerfFormattedData_PerfDisk_PhysicalDisk -Filter "Name='_Total'" -ErrorAction Stop | Select-Object -First 1
+            if ($pd) { $dsk.Add([Math]::Min(100.0, [double]$pd.PercentDiskTime)); $dq.Add([double]$pd.AvgDiskQueueLength) }
+        } catch {}
+        try {
+            $curMem = @{}
+            foreach ($p in @(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop)) {
+                $nm = [string]$p.Name
+                if ($nm -eq '_Total' -or $nm -eq 'Idle') { continue }
+                $base = $nm -replace '#\d+$', ''
+                $procCpu[$base] = [double]$procCpu[$base] + ([double]$p.PercentProcessorTime / $logical)
+                $curMem[$base] = [double]$curMem[$base] + [double]$p.WorkingSet
+                $pidName[[int]$p.IDProcess] = $base
+            }
+            foreach ($k in $curMem.Keys) { if ([double]$curMem[$k] -gt [double]$procMem[$k]) { $procMem[$k] = [double]$curMem[$k] } }
+        } catch {}
+        $samples++
+        $el = $t0.ElapsedMilliseconds
+        if ($el -lt 1000) { Start-Sleep -Milliseconds (1000 - $el) }
+    }
+    $avg = { param($l) if ($l.Count -gt 0) { [Math]::Round((($l | Measure-Object -Average).Average), 1) } else { 0.0 } }
+    $peak = { param($l) if ($l.Count -gt 0) { [Math]::Round((($l | Measure-Object -Maximum).Maximum), 1) } else { 0.0 } }
+    $res = @{ Seconds = $samples; Logical = $logical; GpuAvailable = ($gpuOk -and $gpu.Count -gt 0) }
+    $res.CpuAvg = & $avg $cpu
+    $res.CpuPeak = & $peak $cpu
+    $res.HotAvg = & $avg $hot
+    $res.GpuAvg = & $avg $gpu
+    $res.GpuPeak = & $peak $gpu
+    $res.VramGB = [Math]::Round($vramMax, 1)
+    $res.RamAvg = & $avg $ram
+    $res.DiskAvg = & $avg $dsk
+    $res.DiskQ = & $avg $dq
+    $div = [Math]::Max(1, $samples)
+    $topCpu = @()
+    foreach ($k in ($procCpu.Keys | Sort-Object { -[double]$procCpu[$_] } | Select-Object -First 6)) {
+        $topCpu += @{ Name = [string]$k; Pct = [Math]::Round([double]$procCpu[$k] / $div, 1) }
+    }
+    $res.TopCpu = $topCpu
+    $topMem = @()
+    foreach ($k in ($procMem.Keys | Sort-Object { -[double]$procMem[$_] } | Select-Object -First 5)) {
+        $topMem += @{ Name = [string]$k; MB = [int]([double]$procMem[$k] / 1MB) }
+    }
+    $res.TopMem = $topMem
+    $res.TopGpuName = ''
+    $res.TopGpuPct = 0.0
+    $best = 0.0
+    foreach ($k in $gpuProc.Keys) {
+        if ([double]$gpuProc[$k] -gt $best) {
+            $best = [double]$gpuProc[$k]
+            $res.TopGpuName = [string]$pidName[[int]$k]
+        }
+    }
+    $res.TopGpuPct = [Math]::Round($best / $div, 1)
+    return $res
+}
+
+function Get-WinSatScores {
+    try {
+        $w = Get-CimInstance Win32_WinSAT -ErrorAction Stop
+        return @{
+            Ok = ([int]$w.WinSATAssessmentState -eq 1)
+            Cpu = [double]$w.CPUScore; Mem = [double]$w.MemoryScore; Gfx = [double]$w.GraphicsScore
+            D3D = [double]$w.D3DScore; Disk = [double]$w.DiskScore; Level = [double]$w.WinSPRLevel
+        }
+    } catch { return @{ Ok = $false } }
+}
+
+function Invoke-WinSat {
+    $res = @{ Cancelled = $false; Error = '' }
+    try {
+        $p = Start-Process -FilePath 'winsat.exe' -ArgumentList 'formal' -WindowStyle Hidden -PassThru
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $p.HasExited) {
+            if ($script:Sync.Cancel) {
+                try { $p.Kill() } catch {}
+                $res.Cancelled = $true
+                return $res
+            }
+            $script:Sync.Progress = 'WinSAT: измерение ' + [int]$sw.Elapsed.TotalSeconds + ' с (обычно 2–4 минуты; ноутбук подключите к питанию)'
+            Start-Sleep -Milliseconds 700
+        }
+    } catch { $res.Error = $_.Exception.Message }
+    $res.Scores = Get-WinSatScores
+    return $res
+}
+
+function Show-DiagRows($rows) {
+    $lvG.Items.Clear()
+    $cnt = @{ ok = 0; warn = 0; bad = 0; info = 0 }
+    foreach ($r in @($rows)) {
+        $it = New-Object System.Windows.Forms.ListViewItem([string]$r.Name)
+        [void]$it.SubItems.Add([string]$r.Result)
+        [void]$it.SubItems.Add([string]$r.Advice)
+        switch ($r.State) {
+            'ok'   { $it.ForeColor = $script:Pal.Ok }
+            'warn' { $it.ForeColor = $script:Pal.Warn }
+            'bad'  { $it.ForeColor = $script:Pal.Bad }
+            default { $it.ForeColor = $script:Pal.Muted }
+        }
+        $cnt[[string]$r.State] = 1 + [int]$cnt[[string]$r.State]
+        [void]$lvG.Items.Add($it)
+    }
+    $lblDiag.Text = 'Хорошо: ' + $cnt['ok'] + ', внимание: ' + $cnt['warn'] + ', проблем: ' + $cnt['bad']
+    Write-Log ('Диагностика завершена. ' + $lblDiag.Text)
+}
+
+function Invoke-Diagnostics {
+    Write-Log 'Диагностика...'
+    Start-Bg -Title 'Проверяю компьютер...' -Work {
+        param($Req)
+        $Sync.Result = Get-DiagRows
+    } -OnDone { Show-DiagRows $script:Sync.Result }
+}
+$btnDiag.Add_Click({ Invoke-Diagnostics })
+
+# ==========================================================================
+#  ДЕЙСТВИЯ ИНТЕРФЕЙСА (тяжёлое выполняется в фоне)
+# ==========================================================================
+function Invoke-Scan {
+    $targets = @()
+    foreach ($it in $lvC.Items) { $targets += $it.Tag; $it.SubItems[1].Text = '...' }
+    Write-Log 'Сканирование мусора...'
+    Start-Bg -Title 'Сканирую мусор...' -Data @{ Targets = $targets } -Work {
+        param($Req)
+        $res = @{}
+        foreach ($t in $Req.Targets) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'Сканирую: ' + $t.Name
+            $res[$t.Id] = [long](Get-CleanSize $t)
+        }
+        $Sync.Result = $res
+    } -OnDone {
+        $res = $script:Sync.Result
+        $total = [long]0
+        foreach ($it in $lvC.Items) {
+            if ($res -and $res.ContainsKey($it.Tag.Id)) {
+                $sz = [long]$res[$it.Tag.Id]
+                $it.SubItems[1].Text = Format-Size $sz
+                $it.Tag.Size = $sz
+                if ($it.Checked) { $total += $sz }
+            } else { $it.SubItems[1].Text = '—' }
+        }
+        $lblTotal.Text = 'Можно освободить (выбранное): ' + (Format-Size $total)
+        Write-Log ('Сканирование завершено. Выбрано к очистке: ' + (Format-Size $total))
+        if ($script:ScanThenClean) {
+            $script:ScanThenClean = $false
+            if ($res) { Invoke-Clean }
+        }
+    }
+}
+
+function Invoke-Clean {
+    $sel = @($lvC.Items | Where-Object { $_.Checked })
+    if ($sel.Count -eq 0) { Show-Msg 'Ничего не выбрано.'; return }
+    $names = ($sel | ForEach-Object { '  • ' + $_.Text }) -join "`n"
+    if (-not (Ask-Yes ("Будет очищено:`n$names`n`nПродолжить?"))) { return }
+    if (($sel | Where-Object { $_.Tag.Type -eq 'WinOld' }) -and -not (Ask-Yes 'Windows.old удаляется НЕОБРАТИМО, откат на прошлую версию Windows станет невозможен. Точно удалить?')) {
+        foreach ($i in ($sel | Where-Object { $_.Tag.Type -eq 'WinOld' })) { $i.Checked = $false }
+        $sel = @($sel | Where-Object { $_.Tag.Type -ne 'WinOld' })
+    }
+    if ($sel.Count -eq 0) { return }
+    $targets = @()
+    foreach ($it in $sel) { $targets += $it.Tag }
+    Start-Bg -Title 'Очищаю...' -Data @{ Targets = $targets } -Work {
+        param($Req)
+        $after = @{}
+        $freed = [long]0
+        foreach ($t in $Req.Targets) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'Очищаю: ' + $t.Name
+            Write-Log ('Очистка: ' + $t.Name)
+            if ($null -ne $t.Size) { $before = [long]$t.Size } else { $before = [long](Get-CleanSize $t) }
+            Clear-Target $t
+            $now = [long](Get-CleanSize $t)
+            $d = [Math]::Max([long]0, [long]($before - $now))
+            $freed += $d
+            $after[$t.Id] = $now
+            Write-Log ('   освобождено ' + (Format-Size $d))
+        }
+        $Sync.Result = @{ After = $after; Freed = $freed }
+    } -OnDone {
+        $r = $script:Sync.Result
+        if (-not $r) { return }
+        foreach ($it in $lvC.Items) {
+            if ($r.After.ContainsKey($it.Tag.Id)) {
+                $it.SubItems[1].Text = Format-Size $r.After[$it.Tag.Id]
+                $it.Tag.Size = [long]$r.After[$it.Tag.Id]
+            }
+        }
+        $lblTotal.Text = 'Освобождено: ' + (Format-Size $r.Freed)
+        Write-Log ('Готово. Всего освобождено: ' + (Format-Size $r.Freed))
+        Show-Msg ('Очистка завершена. Освобождено: ' + (Format-Size $r.Freed) + '.')
+    }
+}
+
+function Refresh-Tweaks {
+    $plain = @()
+    foreach ($t in $script:Tweaks) { $plain += (ConvertTo-PlainTweak $t) }
+    Start-Bg -Title 'Проверяю текущее состояние настроек...' -Data @{ Tweaks = $plain } -Work {
+        param($Req)
+        $res = @{}
+        $n = 0
+        foreach ($t in $Req.Tweaks) {
+            if ($Sync.Cancel) { break }
+            $n++
+            $Sync.Progress = 'Проверка настроек: ' + $n + ' из ' + $Req.Tweaks.Count
+            $res[$t.Id] = [bool](Test-Tweak $t)
+        }
+        $Sync.Result = $res
+    } -OnDone { Fill-Tweaks $script:Sync.Result }
+}
+
+function Fill-Tweaks($states) {
+    $lvT.BeginUpdate()
+    $lvT.Items.Clear()
+    $script:origState = @{}
+    foreach ($t in $script:Tweaks) {
+        $st = $false
+        if ($states -and $states.ContainsKey($t.Id)) { $st = [bool]$states[$t.Id] }
+        $script:origState[$t.Id] = $st
+        $it = New-Object System.Windows.Forms.ListViewItem($t.Name)
+        [void]$it.SubItems.Add($t.Risk)
+        [void]$it.SubItems.Add($t.Desc)
+        $it.Tag = $t
+        $it.Group = $groups[$t.Cat]
+        $it.UseItemStyleForSubItems = $false
+        if ($t.Risk -eq 'ВЫСОКИЙ') { $it.SubItems[1].ForeColor = $script:Pal.Bad }
+        elseif ($t.Risk -ne 'Низкий') { $it.SubItems[1].ForeColor = $script:Pal.Warn }
+        $it.Checked = $st
+        [void]$lvT.Items.Add($it)
+    }
+    $lvT.EndUpdate()
+    if ($script:HwProfile -or $script:MonProfile) { Update-Recommendations }
+}
+
+function Apply-Tweaks {
+    $changes = @()
+    foreach ($it in $lvT.Items) {
+        if ($it.Checked -ne $script:origState[$it.Tag.Id]) { $changes += , @($it.Tag, $it.Checked) }
+    }
+    Invoke-ApplyChanges $changes
+}
+
+function Invoke-ApplyChanges($changes) {
+    if ($changes.Count -eq 0) { Show-Msg 'Нет изменений: отметьте или снимите галочки.'; return }
+    $shown = @($changes | Select-Object -First 25 | ForEach-Object { $(if ($_[1]) { '  + ' } else { '  - (вернуть) ' }) + $_[0].Name })
+    $lines = $shown -join "`n"
+    if ($changes.Count -gt 25) { $lines += "`n  ... и ещё " + ($changes.Count - 25) }
+    if (-not (Ask-Yes ("Изменений: $($changes.Count)`n`n$lines`n`nПеред применением будет создана точка восстановления. Продолжить?"))) { return }
+    $risky = @($changes | Where-Object { $_[1] -and $_[0].Risk -eq 'ВЫСОКИЙ' })
+    if ($risky.Count -gt 0) {
+        $rn = ($risky | ForEach-Object { '  • ' + $_[0].Name }) -join "`n"
+        if (-not (Ask-Yes ("Среди изменений есть настройки с ВЫСОКИМ риском (снижают защиту системы):`n$rn`n`nУверены, что хотите их применить?"))) { return }
+    }
+    $list = @()
+    foreach ($c in $changes) {
+        $list += @{ T = (ConvertTo-PlainTweak $c[0]); Enable = [bool]$c[1]; Name = [string]$c[0].Name; Explorer = [bool]$c[0].Explorer; Reboot = [bool]$c[0].Reboot }
+    }
+    $script:PendingApply = $list
+    # этап 1: точка восстановления (в фоне, может занять до минуты)
+    Start-Bg -Title 'Создаю точку восстановления...' -Data @{ Desc = ('Оптимизатор Windows ' + (Get-Date -Format 'yyyy-MM-dd HH:mm')) } -Work {
+        param($Req)
+        $Sync.Result = [bool](New-RestorePoint $Req.Desc)
+    } -OnDone {
+        $ok = [bool]$script:Sync.Result
+        if (-not $ok) {
+            if (-not (Ask-Yes 'Точку восстановления создать не удалось (защита системы может быть выключена). Применить изменения без неё?')) { return }
+        }
+        Start-ApplyStage2
+    }
+}
+
+function Start-ApplyStage2 {
+    Start-Bg -Title 'Применяю настройки...' -Data @{ Changes = $script:PendingApply } -Work {
+        param($Req)
+        $res = @{ Errors = 0; Reboot = @(); Explorer = $false }
+        foreach ($c in $Req.Changes) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'Применяю: ' + $c.Name
+            try {
+                Invoke-Tweak $c.T $c.Enable
+                if ($c.Enable) { Write-Log ('Применено: ' + $c.Name) } else { Write-Log ('Возвращено: ' + $c.Name) }
+                if ($c.Explorer) { $res.Explorer = $true }
+                if ($c.Reboot) { $res.Reboot += $c.Name }
+            } catch {
+                $res.Errors++
+                Write-Log ('ОШИБКА [' + $c.Name + ']: ' + $_.Exception.Message)
+            }
+        }
+        $Sync.Result = $res
+    } -OnDone {
+        $r = $script:Sync.Result
+        if (-not $r) { Refresh-Tweaks; return }
+        if ($r.Explorer) { Restart-Explorer }
+        Refresh-Tweaks
+        $msg = 'Готово.'
+        if ($r.Errors -gt 0) { $msg += ' Ошибок: ' + $r.Errors + ' (подробности в журнале внизу).' }
+        if ($r.Reboot.Count -gt 0) { $msg += "`n`nДля полного вступления в силу нужна ПЕРЕЗАГРУЗКА:`n" + (($r.Reboot | ForEach-Object { '  • ' + $_ }) -join "`n") }
+        else { $msg += ' Часть настроек (меню, мышь, поиск Пуска) вступит в силу после выхода из системы.' }
+        Show-Msg $msg
+    }
+}
+
+function Scan-Apps {
+    Write-Log 'Поиск установленных приложений...'
+    Start-Bg -Title 'Ищу установленные приложения...' -Work {
+        param($Req)
+        $Sync.Result = @(Get-InstalledAppNames)
+    } -OnDone {
+        $names = @($script:Sync.Result | Where-Object { $null -ne $_ })
+        $lvA.Items.Clear()
+        foreach ($a in $AppList) {
+            $inst = ($names -contains $a[0])
+            $it = New-Object System.Windows.Forms.ListViewItem($a[1])
+            [void]$it.SubItems.Add($(if ($inst) { 'Установлено' } else { 'Нет' }))
+            [void]$it.SubItems.Add($a[0])
+            $it.Tag = [pscustomobject]@{ Pkg = $a[0]; Installed = $inst }
+            $it.Checked = $inst
+            if (-not $inst) { $it.ForeColor = $script:Pal.Muted }
+            [void]$lvA.Items.Add($it)
+        }
+        Write-Log ('Найдено установленных из списка: ' + @($lvA.Items | Where-Object { $_.Tag.Installed }).Count)
+    }
+}
+
+function Remove-Apps {
+    $sel = @($lvA.Items | Where-Object { $_.Checked -and $_.Tag.Installed })
+    if ($sel.Count -eq 0) { Show-Msg 'Нет отмеченных установленных приложений. Сначала нажмите «Сканировать».'; return }
+    $names = ($sel | ForEach-Object { '  • ' + $_.Text }) -join "`n"
+    if (-not (Ask-Yes ("Будут удалены:`n$names`n`nИх можно вернуть из Microsoft Store. Продолжить?"))) { return }
+    $pk = @()
+    foreach ($it in $sel) { $pk += , @($it.Tag.Pkg, $it.Text) }
+    Start-Bg -Title 'Удаляю приложения...' -Data @{ Apps = $pk } -Work {
+        param($Req)
+        $Sync.Progress = 'Создаю точку восстановления...'
+        [void](New-RestorePoint 'Оптимизатор Windows: удаление приложений')
+        foreach ($a in $Req.Apps) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'Удаляю: ' + $a[1]
+            Write-Log ('Удаляю: ' + $a[1])
+            try { Remove-AppByName $a[0] } catch { Write-Log ('ОШИБКА: ' + $_.Exception.Message) }
+        }
+    } -OnDone {
+        Scan-Apps
+        Show-Msg 'Удаление завершено.'
+    }
+}
+
+function Invoke-LargeSearch {
+    $root = $txtLf.Text.Trim()
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { Show-Msg 'Папка не найдена.' 'Warning'; return }
+    if (Test-Protected $root) { Show-Msg 'Системные папки не сканируются.' 'Warning'; return }
+    $lvL.Items.Clear()
+    Write-Log ('Поиск крупных файлов: ' + $root)
+    Start-Bg -Title 'Ищу крупные файлы...' -Data @{ Root = $root; Min = [long]($nudLf.Value * 1MB) } -Work {
+        param($Req)
+        $files = Find-Files $Req.Root $Req.Min
+        $Sync.Result = @($files | Sort-Object -Property Length -Descending | Select-Object -First 500)
+    } -OnDone {
+        $top = @($script:Sync.Result | Where-Object { $null -ne $_ })
+        $lvL.BeginUpdate()
+        foreach ($f in $top) {
+            $it = New-Object System.Windows.Forms.ListViewItem((Format-Size $f.Length))
+            [void]$it.SubItems.Add($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+            [void]$it.SubItems.Add($f.FullName)
+            $it.Tag = @{ Path = $f.FullName; Length = $f.Length }
+            [void]$lvL.Items.Add($it)
+        }
+        $lvL.EndUpdate()
+        $lblLfStat.Text = 'В списке файлов: ' + $top.Count
+        Write-Log ('Крупные файлы: в списке ' + $top.Count)
+    }
+}
+
+function Remove-LargeSelected {
+    $sel = @($lvL.Items | Where-Object { $_.Checked })
+    if ($sel.Count -eq 0) { Show-Msg 'Отметьте файлы галочками.'; return }
+    $bad = @($sel | Where-Object { Test-Protected $_.Tag.Path })
+    $sel = @($sel | Where-Object { -not (Test-Protected $_.Tag.Path) })
+    if ($bad.Count -gt 0) { Write-Log ('Пропущено системных файлов: ' + $bad.Count) }
+    if ($sel.Count -eq 0) { return }
+    $sum = [long]0
+    foreach ($it in $sel) { $sum += [long]$it.Tag.Length }
+    if (-not (Ask-Yes ('Переместить в Корзину файлов: ' + $sel.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
+    $paths = @()
+    foreach ($it in $sel) { $paths += $it.Tag.Path }
+    Start-Bg -Title 'Перемещаю в Корзину...' -Data @{ Paths = $paths } -Work {
+        param($Req)
+        $done = @()
+        foreach ($p in $Req.Paths) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'В Корзину: ' + $p
+            try { Send-ToRecycle $p; $done += $p } catch { Write-Log ('Не удалось удалить ' + $p + ': ' + $_.Exception.Message) }
+        }
+        $Sync.Result = $done
+    } -OnDone {
+        $done = @($script:Sync.Result | Where-Object { $null -ne $_ })
+        foreach ($it in @($lvL.Items)) { if ($done -contains $it.Tag.Path) { $lvL.Items.Remove($it) } }
+        Write-Log ('В Корзину перемещено файлов: ' + $done.Count)
+    }
+}
+
+function Invoke-DupSearch {
+    $root = $txtDup.Text.Trim()
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { Show-Msg 'Папка не найдена.' 'Warning'; return }
+    if (Test-Protected $root) { Show-Msg 'Системные папки не сканируются.' 'Warning'; return }
+    $lvD.Items.Clear(); $lvD.Groups.Clear()
+    Write-Log ('Поиск дубликатов: ' + $root)
+    Start-Bg -Title 'Ищу дубликаты...' -Data @{ Root = $root; Min = [long]($nudDup.Value * 1MB) } -Work {
+        param($Req)
+        $files = Find-Files $Req.Root $Req.Min
+        $sizeGroups = @($files | Group-Object -Property Length | Where-Object { $_.Count -gt 1 })
+        $total = 0
+        foreach ($sg in $sizeGroups) { $total += $sg.Count }
+        $done = 0
+        $dups = New-Object System.Collections.Generic.List[object]
+        foreach ($sg in $sizeGroups) {
+            if ($Sync.Cancel) { break }
+            $partial = @{}
+            foreach ($f in $sg.Group) {
+                if ($Sync.Cancel) { break }
+                $done++
+                $Sync.Progress = 'Сравниваю файлы: ' + $done + ' из ' + $total
+                $h = Get-HashOf $f.FullName 65536
+                if (-not $h) { continue }
+                if (-not $partial.ContainsKey($h)) { $partial[$h] = New-Object System.Collections.Generic.List[object] }
+                $partial[$h].Add($f)
+            }
+            foreach ($pk in @($partial.Keys)) {
+                $cand = $partial[$pk]
+                if ($cand.Count -lt 2) { continue }
+                $full = @{}
+                foreach ($f in $cand) {
+                    if ($Sync.Cancel) { break }
+                    if ($f.Length -le 65536) { $h = $pk } else { $Sync.Progress = 'Проверяю: ' + $f.Name; $h = Get-HashOf $f.FullName 0 }
+                    if (-not $h) { continue }
+                    if (-not $full.ContainsKey($h)) { $full[$h] = New-Object System.Collections.Generic.List[object] }
+                    $full[$h].Add($f)
+                }
+                foreach ($fk in @($full.Keys)) {
+                    if ($full[$fk].Count -ge 2) { $dups.Add(@{ Files = @($full[$fk] | Sort-Object -Property LastWriteTime) }) }
+                }
+            }
+        }
+        $sorted = @($dups | Sort-Object -Property { $_.Files[0].Length * ($_.Files.Count - 1) } -Descending | Select-Object -First 400)
+        $Sync.Result = $sorted
+    } -OnDone {
+        $sorted = @($script:Sync.Result | Where-Object { $null -ne $_ })
+        $wasted = [long]0
+        $gid = 0
+        $lvD.BeginUpdate()
+        foreach ($d in $sorted) {
+            $gid++
+            $list = @($d.Files)
+            $wasted += [long]$list[0].Length * ($list.Count - 1)
+            $hdr = 'Набор {0}: {1} копий по {2}' -f $gid, $list.Count, (Format-Size $list[0].Length)
+            $g = New-Object System.Windows.Forms.ListViewGroup(('g' + $gid), $hdr)
+            [void]$lvD.Groups.Add($g)
+            for ($k = 0; $k -lt $list.Count; $k++) {
+                $f = $list[$k]
+                $it = New-Object System.Windows.Forms.ListViewItem($f.Name)
+                [void]$it.SubItems.Add((Format-Size $f.Length))
+                [void]$it.SubItems.Add($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+                [void]$it.SubItems.Add($f.DirectoryName)
+                $it.Tag = @{ Path = $f.FullName; Length = $f.Length; GroupId = $gid; Keep = ($k -eq 0) }
+                $it.Group = $g
+                $it.Checked = ($k -gt 0)
+                [void]$lvD.Items.Add($it)
+            }
+        }
+        $lvD.EndUpdate()
+        $lblDupStat.Text = 'Наборов дубликатов: ' + $sorted.Count + ', можно освободить: ' + (Format-Size $wasted)
+        Write-Log ('Дубликаты: ' + $lblDupStat.Text)
+    }
+}
+
+function Remove-DupSelected {
+    $items = @($lvD.Items)
+    if ($items.Count -eq 0) { return }
+    $todo = New-Object System.Collections.Generic.List[object]
+    $skipped = 0
+    foreach ($grp in ($items | Group-Object -Property { $_.Tag.GroupId })) {
+        $checked = @($grp.Group | Where-Object { $_.Checked })
+        if ($checked.Count -eq 0) { continue }
+        if ($checked.Count -eq $grp.Count) { $skipped++; continue }   # нельзя удалять все копии
+        foreach ($c in $checked) {
+            if (Test-Protected $c.Tag.Path) { continue }
+            $todo.Add($c)
+        }
+    }
+    if ($skipped -gt 0) { Write-Log ('Пропущено наборов, где отмечены все копии: ' + $skipped + ' (одна копия всегда остаётся)') }
+    if ($todo.Count -eq 0) { Show-Msg 'Нечего удалять. В каждом наборе должна остаться хотя бы одна неотмеченная копия.'; return }
+    $sum = [long]0
+    foreach ($it in $todo) { $sum += [long]$it.Tag.Length }
+    if (-not (Ask-Yes ('Переместить в Корзину файлов: ' + $todo.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
+    $paths = @()
+    foreach ($it in $todo) { $paths += $it.Tag.Path }
+    Start-Bg -Title 'Перемещаю в Корзину...' -Data @{ Paths = $paths } -Work {
+        param($Req)
+        $done = @()
+        foreach ($p in $Req.Paths) {
+            if ($Sync.Cancel) { break }
+            $Sync.Progress = 'В Корзину: ' + $p
+            try { Send-ToRecycle $p; $done += $p } catch { Write-Log ('Не удалось удалить ' + $p + ': ' + $_.Exception.Message) }
+        }
+        $Sync.Result = $done
+    } -OnDone {
+        $done = @($script:Sync.Result | Where-Object { $null -ne $_ })
+        foreach ($it in @($lvD.Items)) { if ($done -contains $it.Tag.Path) { $lvD.Items.Remove($it) } }
+        Write-Log ('В Корзину перемещено дубликатов: ' + $done.Count)
+    }
+}
+
+function Refresh-Home {
+    Start-Bg -Silent -Title 'Обновляю сводку...' -Work {
+        param($Req)
+        $r = @{}
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem
+            $r.OS = [string]$os.Caption; $r.Build = [string]$os.BuildNumber
+            $r.TotalKB = [double]$os.TotalVisibleMemorySize; $r.FreeKB = [double]$os.FreePhysicalMemory
+            $r.Boot = $os.LastBootUpTime
+            $dk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $env:SystemDrive + "'")
+            $r.DSize = [double]$dk.Size; $r.DFree = [double]$dk.FreeSpace
+        } catch { $r.Error = $_.Exception.Message }
+        $Sync.Result = $r
+    } -OnDone {
+        $r = $script:Sync.Result
+        if (-not $r -or $r.Error -or -not $r.TotalKB -or -not $r.DSize) { return }
+        $tot = $r.TotalKB * 1KB
+        $used = $tot - ($r.FreeKB * 1KB)
+        $pRam = 100 * $used / $tot
+        $valRam.Text = (Format-Size $used) + ' из ' + (Format-Size $tot)
+        $subRam.Text = ('{0:N0}% занято, свободно {1}' -f $pRam, (Format-Size ($r.FreeKB * 1KB)))
+        Set-Meter $mRam $pRam
+        $dUsed = $r.DSize - $r.DFree
+        $pDisk = 100 * $dUsed / $r.DSize
+        $valDisk.Text = (Format-Size $dUsed) + ' из ' + (Format-Size $r.DSize)
+        $subDisk.Text = ('{0:N0}% занято, свободно {1}' -f $pDisk, (Format-Size $r.DFree))
+        Set-Meter $mDisk $pDisk
+        $up = (Get-Date) - $r.Boot
+        $valUp.Text = ('{0} д {1} ч {2} мин' -f $up.Days, $up.Hours, $up.Minutes)
+        $subUp.Text = $r.OS + ', сборка ' + $r.Build
+    }
+}
+function Start-RestorePointBg([string]$desc) {
+    Start-Bg -Title 'Создаю точку восстановления...' -Data @{ Desc = $desc } -Work {
+        param($Req)
+        $Sync.Result = [bool](New-RestorePoint $Req.Desc)
+    } -OnDone {
+        if ([bool]$script:Sync.Result) { Show-Msg 'Точка восстановления создана.' }
+        else { Show-Msg 'Не удалось создать точку. Проверьте, что защита системы включена для системного диска.' 'Warning' }
+    }
+}
+
+# ==========================================================================
+#  ТЕМЫ ОФОРМЛЕНИЯ (светлая / тёмная) и настройки программы
+# ==========================================================================
+$script:SettingsFile = Join-Path $script:LogDir 'settings.txt'
+function Get-Setting([string]$key, [string]$default = '') {
+    try {
+        if (Test-Path -LiteralPath $script:SettingsFile) {
+            foreach ($l in (Get-Content -LiteralPath $script:SettingsFile)) {
+                $p = $l -split '=', 2
+                if ($p.Count -eq 2 -and $p[0].Trim() -eq $key) { return $p[1].Trim() }
+            }
+        }
+    } catch {}
+    return $default
+}
+function Set-Setting([string]$key, [string]$value) {
+    try {
+        $lines = @()
+        if (Test-Path -LiteralPath $script:SettingsFile) {
+            foreach ($l in (Get-Content -LiteralPath $script:SettingsFile)) {
+                if (($l -split '=', 2)[0].Trim() -ne $key) { $lines += $l }
+            }
+        }
+        $lines += ($key + '=' + $value)
+        Set-Content -LiteralPath $script:SettingsFile -Value $lines -Encoding UTF8
+    } catch {}
+}
+function Get-SystemTheme {
+    $v = Get-Reg 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme'
+    if ($null -ne $v -and [int]$v -eq 0) { return 'dark' }
+    return 'light'
+}
+
+function Convert-One($c, $map) {
+    if ($c -is [System.Windows.Forms.Button]) { Set-BtnTheme $c; return }
+    if ($c -is [System.Windows.Forms.TextBox]) {
+        if ($c -eq $script:txtLog) { $c.BackColor = $script:Pal.LogBack }
+        elseif ($c -eq $script:tips) { $c.BackColor = $script:Pal.Card }
+        else { $c.BackColor = $script:Pal.Input }
+        $c.ForeColor = $script:Pal.Text
+        return
+    }
+    if ($c -is [System.Windows.Forms.NumericUpDown]) {
+        $c.BackColor = $script:Pal.Input
+        $c.ForeColor = $script:Pal.Text
+        return
+    }
+    if ($c -is [System.Windows.Forms.ProgressBar]) { return }
+    $k = [int]$c.BackColor.ToArgb()
+    if ($map.ContainsKey($k)) { $c.BackColor = $map[$k] }
+    $k = [int]$c.ForeColor.ToArgb()
+    if ($map.ContainsKey($k)) { $c.ForeColor = $map[$k] }
+    if ($c -is [System.Windows.Forms.ListView] -and $c.Items.Count -le 3000) {
+        foreach ($it in $c.Items) {
+            $k = [int]$it.ForeColor.ToArgb()
+            if ($map.ContainsKey($k)) { $it.ForeColor = $map[$k] }
+            if (-not $it.UseItemStyleForSubItems) {
+                foreach ($si in $it.SubItems) {
+                    $k = [int]$si.ForeColor.ToArgb()
+                    if ($map.ContainsKey($k)) { $si.ForeColor = $map[$k] }
+                }
+            }
+        }
+    }
+    $c.Invalidate()
+}
+
+function Convert-Tree($parent, $map) {
+    foreach ($c in $parent.Controls) {
+        if ($c -eq $script:side) { continue }
+        Convert-One $c $map
+        if ($c.Controls.Count -gt 0) { Convert-Tree $c $map }
+    }
+}
+
+# тёмные заголовки списков, полосы прокрутки и заголовок окна (Windows 10 1809+ / Windows 11)
+function Set-NativeTheme {
+    try {
+        $dark = ($script:ThemeName -eq 'dark')
+        foreach ($ctl in @($script:lvC, $script:lvT, $script:lvA, $script:lvS, $script:lvL, $script:lvD, $script:lvG, $script:txtLog, $script:tips)) {
+            if ($ctl -and $ctl.IsHandleCreated) {
+                # тёмные заголовки/полосы прокрутки; для светлой темы возвращаем стандартный вид (null, null)
+                if ($dark) { [void][Native.Win]::SetWindowTheme($ctl.Handle, 'DarkMode_Explorer', $null) }
+                else { [void][Native.Win]::SetWindowTheme($ctl.Handle, $null, $null) }
+            }
+        }
+        if ($script:form.IsHandleCreated) {
+            if ($dark) { $v = 1 } else { $v = 0 }
+            $rc = [Native.Win]::DwmSetWindowAttribute($script:form.Handle, 20, [ref]$v, 4)
+            if ($rc -ne 0) { [void][Native.Win]::DwmSetWindowAttribute($script:form.Handle, 19, [ref]$v, 4) }
+        }
+    } catch {}
+}
+function Apply-Theme([string]$name) {
+    if (-not $script:Themes.ContainsKey($name)) { return }
+    $keys = @('Back', 'Card', 'Line', 'Text', 'Muted', 'Track', 'LogBack', 'Ok', 'Warn', 'Bad', 'Accent')
+    $old = @{}
+    foreach ($k in $keys) { $old[$k] = $script:Pal[$k] }
+    foreach ($k in $script:Themes[$name].Keys) { $script:Pal[$k] = $script:Themes[$name][$k] }
+    $script:ThemeName = $name
+    $map = @{}
+    foreach ($k in $keys) { $map[[int]$old[$k].ToArgb()] = $script:Pal[$k] }
+    $map[[int][System.Drawing.SystemColors]::ControlText.ToArgb()] = $script:Pal.Text
+    $hasH = $script:form.IsHandleCreated
+    if ($hasH) { [void][Native.Win]::SendMessage($script:form.Handle, 11, [IntPtr]0, [IntPtr]::Zero) }   # заморозить перерисовку
+    try {
+        $script:form.SuspendLayout()
+        $script:form.BackColor = $script:Pal.Back
+        Convert-Tree $script:form $map
+        # боковое меню всегда тёмное, но подстраивается под тему
+        foreach ($c in @($script:side, $script:menu, $script:brand, $script:brandPic, $script:brandTitle, $script:brandSub, $script:verBar, $script:verLbl, $script:byLbl)) {
+            $c.BackColor = $script:Pal.SideBack
+        }
+        $script:brandTitle.ForeColor = $script:Pal.Text
+        $script:brandSub.ForeColor = $script:Pal.Muted
+        $script:verLbl.ForeColor = $script:Pal.Muted
+        $script:byLbl.ForeColor = (Blend-Color $script:Pal.Muted $script:Pal.Accent 0.55)
+        $script:hdr.BackColor = $script:Pal.Back
+        $script:form.ResumeLayout($true)
+    } finally {
+        if ($hasH) { [void][Native.Win]::SendMessage($script:form.Handle, 11, [IntPtr]1, [IntPtr]::Zero) }
+    }
+    Set-NativeTheme
+    $script:form.Invalidate($true)
+    $script:menu.Invalidate()
+}
+# смена темы: снимок окна плавно растворяется поверх нового оформления
+function Set-ThemeMode([string]$name) {
+    if (-not $script:Themes.ContainsKey($name)) { return }
+    if ($name -eq $script:ThemeName) { Set-SwitchState $script:themeSwitch ($name -eq 'dark'); return }
+    $snap = $null
+    if ($script:FxAnim -and $script:UiReady) { $snap = New-ScreenSnap $script:form }
+    if ($snap) { Start-Fade $script:form $snap 230 $true }
+    Apply-Theme $name
+    Set-SwitchState $script:themeSwitch ($name -eq 'dark')
+    Set-Setting 'theme' $name
+    $script:form.Update()
+    if ($script:Fade) { $script:Fade.Hold = $false }
+    if ($name -eq 'dark') { Write-Log 'Тема оформления: тёмная' } else { Write-Log 'Тема оформления: светлая' }
+}
+
+function Set-FxAnim([bool]$on) {
+    $script:FxAnim = $on
+    if ($on) { Set-Setting 'anim' '1'; Write-Log 'Анимации включены' } else { Set-Setting 'anim' '0'; Write-Log 'Анимации выключены' }
+}
+
+function Set-FxSound([bool]$on) {
+    $script:FxSound = $on
+    if ($on) { Set-Setting 'sound' '1'; Write-Log 'Звуки включены'; Play-Sound 'select' } else { Set-Setting 'sound' '0'; Write-Log 'Звуки выключены' }
+}
+# ==========================================================================
+#  СТРАНИЦА «АНАЛИЗ ПК»: характеристики, замеры, подбор настроек
+# ==========================================================================
+$script:HwProfile = $null
+$script:MonProfile = $null
+$script:SatScores = $null
+
+$pgAn = New-Page 'Анализ ПК' 'Определяет характеристики компьютера, замеряет нагрузку во время игры и подбирает настройки именно под него. Ничего не меняется без вашего подтверждения.'
+$lvH = New-List $false
+Add-Col $lvH 'Параметр' 240
+Add-Col $lvH 'Значение' 430
+Add-Col $lvH 'Оценка и совет' 420
+$lvR = New-List $true
+Add-Col $lvR 'Рекомендуемая настройка' 470
+Add-Col $lvR 'Почему рекомендуется' 560
+
+$barAn1 = New-TopBar
+$barAn2 = New-TopBar
+$btnAnRun = New-Btn 'Анализировать ПК' 190 'primary'
+$btnAnMon = New-Btn 'Мониторинг игры' 180 'default'
+$lblAnSec = New-Lbl 'секунд:'
+$nudAn = New-Object System.Windows.Forms.NumericUpDown
+$nudAn.Minimum = 15
+$nudAn.Maximum = 600
+$nudAn.Value = 60
+$nudAn.Width = 70
+$nudAn.Margin = New-Object System.Windows.Forms.Padding(2, 9, 12, 0)
+$btnAnSat = New-Btn 'Тест WinSAT (2–4 мин)' 210 'default'
+$btnAnApply = New-Btn 'Применить рекомендации' 230 'primary'
+$lblAnHint = New-Lbl 'Для замера во время игры: запустите игру, вернитесь сюда, нажмите «Мониторинг игры» и снова переключитесь в игру.'
+$barAn1.Controls.AddRange(@($btnAnRun, $btnAnMon, $lblAnSec, $nudAn, $btnAnSat))
+$barAn2.Controls.AddRange(@($btnAnApply, $lblAnHint))
+
+function New-AnLabel([string]$text) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.Dock = 'Fill'
+    $l.Text = $text
+    $l.TextAlign = 'MiddleLeft'
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    $l.ForeColor = $script:Pal.Text
+    $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 10.5)
+    return $l
+}
+$lblAn1 = New-AnLabel 'Характеристики и измерения'
+$lblAn2 = New-AnLabel 'Рекомендуемые настройки (снимите галочки с ненужных и нажмите «Применить рекомендации»)'
+$tlpAn = New-Object System.Windows.Forms.TableLayoutPanel
+$tlpAn.Dock = 'Fill'
+$tlpAn.ColumnCount = 1
+$tlpAn.RowCount = 4
+[void]$tlpAn.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 100)))
+[void]$tlpAn.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 30)))
+[void]$tlpAn.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 52)))
+[void]$tlpAn.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Absolute', 36)))
+[void]$tlpAn.RowStyles.Add((New-Object System.Windows.Forms.RowStyle('Percent', 48)))
+$tlpAn.Controls.Add($lblAn1, 0, 0)
+$tlpAn.Controls.Add($lvH, 0, 1)
+$tlpAn.Controls.Add($lblAn2, 0, 2)
+$tlpAn.Controls.Add($lvR, 0, 3)
+$pgAn.Controls.Add($tlpAn)
+$pgAn.Controls.Add($barAn2)
+$pgAn.Controls.Add($barAn1)
+
+function Add-HwRow([string]$name, [string]$value, [string]$note, [string]$state) {
+    $it = New-Object System.Windows.Forms.ListViewItem($name)
+    [void]$it.SubItems.Add($value)
+    [void]$it.SubItems.Add($note)
+    $it.UseItemStyleForSubItems = $false
+    switch ($state) {
+        'ok'   { $c = $script:Pal.Ok }
+        'warn' { $c = $script:Pal.Warn }
+        'bad'  { $c = $script:Pal.Bad }
+        'head' { $c = $script:Pal.Accent }
+        default { $c = $script:Pal.Muted }
+    }
+    if ($state -eq 'head') {
+        foreach ($si in $it.SubItems) { $si.ForeColor = $c }
+    } else {
+        $it.SubItems[0].ForeColor = $script:Pal.Text
+        $it.SubItems[1].ForeColor = $script:Pal.Text
+        $it.SubItems[2].ForeColor = $c
+    }
+    [void]$lvH.Items.Add($it)
+}
+
+function Get-Bottleneck($m) {
+    $cpuBusy = ([double]$m.CpuAvg -ge 80) -or ([double]$m.HotAvg -ge 92)
+    $gpuBusy = ($m.GpuAvailable -and ([double]$m.GpuAvg -ge 85))
+    $out = @{ State = 'info'; Text = '' }
+    if (-not $m.GpuAvailable) {
+        $out.Text = 'Нагрузку на видеокарту измерить не удалось (нужны Windows 10 1709+ и современный драйвер).'
+        if ($cpuBusy) { $out.State = 'warn'; $out.Text += ' Процессор загружен сильно: возможно, он ограничивает производительность.' }
+    } elseif ($gpuBusy -and -not $cpuBusy) {
+        $out.State = 'ok'
+        $out.Text = 'Ограничивает видеокарта: она загружена почти полностью, процессор свободен. Для прироста снизьте разрешение и качество теней/эффектов или включите DLSS/FSR.'
+    } elseif ($cpuBusy -and -not $gpuBusy) {
+        $out.State = 'bad'
+        $out.Text = 'Ограничивает процессор (или фоновые программы): видеокарта недогружена. Закройте лишние программы, помогут игровой профиль настроек и снижение нагрузки на ЦП.'
+    } elseif ($cpuBusy -and $gpuBusy) {
+        $out.State = 'warn'
+        $out.Text = 'Высокая нагрузка и на процессор, и на видеокарту: запаса мощности почти нет. Снизьте настройки графики.'
+    } else {
+        $out.State = 'ok'
+        $out.Text = 'Нагрузка невысокая: ограничений по железу не видно. Возможно, игра не запущена, упирается в лимит FPS или включена вертикальная синхронизация.'
+    }
+    if ([double]$m.RamAvg -ge 90) { $out.State = 'bad'; $out.Text += ' Память почти исчерпана: закройте браузер и лишние программы или добавьте ОЗУ.' }
+    if ([double]$m.DiskAvg -ge 90) { $out.State = 'bad'; $out.Text += ' Диск загружен на пределе: возможны подвисания (особенно на HDD).' }
+    # фоновые процессы: всё, кроме самого нагруженного для GPU приложения
+    $bg = 0.0
+    foreach ($p in @($m.TopCpu)) { if ($p.Name -ne $m.TopGpuName) { $bg += [double]$p.Pct } }
+    if ($bg -ge 12.0) { $out.Text += (' Фоновые процессы отнимают около ' + [int]$bg + '% процессора.'); if ($out.State -eq 'ok') { $out.State = 'warn' } }
+    return $out
+}
+
+function Render-Analysis {
+    $hw = $script:HwProfile
+    $m = $script:MonProfile
+    $sat = $script:SatScores
+    $lvH.BeginUpdate()
+    $lvH.Items.Clear()
+    if ($hw) {
+        Add-HwRow '— КОМПЬЮТЕР —' '' '' 'head'
+        if ($hw.IsLaptop) { $t = 'Ноутбук' } else { $t = 'Настольный ПК' }
+        if ($hw.Model) { $t = $t + ', ' + $hw.Model }
+        if ($hw.IsLaptop) { Add-HwRow 'Тип компьютера' $t 'Для ноутбуков режим «Максимальная производительность» и отключение энергосбережения не подбираются (быстрее разряжают батарею и греют).' 'info' }
+        else { Add-HwRow 'Тип компьютера' $t '' 'info' }
+        $cores = [int]$hw.Cores
+        $cv = ([string]$hw.CpuName) + ', ' + $cores + ' ядер / ' + [int]$hw.Threads + ' потоков, до ' + ([Math]::Round([double]$hw.MaxMHz / 1000.0, 1)) + ' ГГц'
+        if ($cores -ge 6) { Add-HwRow 'Процессор' $cv 'Достаточно для современных игр.' 'ok' }
+        elseif ($cores -ge 4) { Add-HwRow 'Процессор' $cv 'Бюджетный: помогут облегчённые настройки и закрытие фоновых программ.' 'warn' }
+        else { Add-HwRow 'Процессор' $cv 'Слабый: возможны просадки в играх и браузере.' 'bad' }
+        $ram = [double]$hw.RamGB
+        $rv = ([string]$ram) + ' ГБ'
+        if ($hw.RamConf -gt 0) { $rv += ', работает на ' + [int]$hw.RamConf + ' МТ/с' }
+        if ($ram -ge 15.5) { $rs = 'ok'; $rn = 'Достаточно.' } elseif ($ram -ge 7.5) { $rs = 'warn'; $rn = 'Минимум для игр: лучше 16 ГБ.' } else { $rs = 'bad'; $rn = 'Мало для Windows 11 и игр: добавьте память.' }
+        if ($hw.RamRated -gt 0 -and $hw.RamConf -gt 0 -and ([int]$hw.RamConf + 100) -lt [int]$hw.RamRated) { $rn += ' Память работает медленнее паспортной (' + [int]$hw.RamRated + '): включите XMP/EXPO в BIOS.'; if ($rs -eq 'ok') { $rs = 'warn' } }
+        Add-HwRow 'Оперативная память' $rv $rn $rs
+        foreach ($g in @($hw.Gpus)) {
+            $gv = [string]$g.Name
+            if ([double]$g.VramGB -gt 0) { $gv += ', ' + $g.VramGB + ' ГБ' }
+            if ([int]$g.DriverYear -gt 0) { $gv += ', драйвер ' + $g.DriverYear + ' г.' }
+            $isD = ([string]$g.Name) -match 'NVIDIA|GeForce|Radeon RX|Radeon Pro|Arc'
+            $isMod = ([string]$g.Name) -match 'RTX\s*(20|30|40|50)\d{2}|RTX\s*A\d|RX\s*(6|7|9)\d{3}|Arc.*[AB]\d{3}'
+            if ($isMod) { $gs = 'ok'; $gn = 'Современная дискретная видеокарта.' }
+            elseif ($isD) { $gs = 'info'; $gn = 'Дискретная видеокарта: подойдут игровые настройки.' }
+            else { $gs = 'warn'; $gn = 'Встроенная графика: тяжёлые игры пойдут на низких настройках.' }
+            if ([int]$g.DriverYear -gt 0 -and ((Get-Date).Year - [int]$g.DriverYear) -ge 2) { $gn += ' Драйвер старый: скачайте свежий на сайте производителя.'; $gs = 'warn' }
+            Add-HwRow 'Видеокарта' $gv $gn $gs
+        }
+        $dv = [string]$hw.DiskModel
+        if ($hw.DiskKind) { $dv += ', ' + $hw.DiskKind }
+        if ([int]$hw.DiskSizeGB -gt 0) { $dv += ', ' + [int]$hw.DiskSizeGB + ' ГБ' }
+        if ([int]$hw.DiskWriteMBs -gt 0) { $dv += ', запись ≈ ' + [int]$hw.DiskWriteMBs + ' МБ/с' }
+        if ($hw.DiskKind -eq 'HDD') { Add-HwRow 'Системный диск' $dv 'Жёсткий диск главный тормоз Windows: замена на SSD даёт самый заметный прирост.' 'bad' }
+        elseif ([int]$hw.DiskWriteMBs -gt 0 -and [int]$hw.DiskWriteMBs -lt 150) { Add-HwRow 'Системный диск' $dv 'Низкая скорость записи для SSD: проверьте здоровье диска и свободное место.' 'warn' }
+        else { Add-HwRow 'Системный диск' $dv '' 'ok' }
+        $ow = [string]$hw.OsName
+        if ([int]$hw.OsBuild -gt 0) { $ow += ' (сборка ' + [int]$hw.OsBuild + ')' }
+        if ([int]$hw.OsBuild -gt 0 -and [int]$hw.OsBuild -lt 22000) { Add-HwRow 'Windows' $ow 'Windows 10 снят с поддержки: рекомендуется Windows 11.' 'warn' } else { Add-HwRow 'Windows' $ow '' 'ok' }
+        $pn = [string]$hw.PowerPlan
+        if ($pn -match '\(([^)]+)\)') { $pn = $Matches[1] }
+        Add-HwRow 'План электропитания' $pn '' 'info'
+        if (@($hw.Launchers).Count -gt 0) { Add-HwRow 'Игровые клиенты' ((@($hw.Launchers)) -join ', ') 'Найдены: будут предложены игровые настройки.' 'info' }
+        else { Add-HwRow 'Игровые клиенты' 'не найдены' '' 'info' }
+        if ($hw.Vanguard) { Add-HwRow 'Античит Vanguard' 'установлен' 'Целостность памяти (HVCI) должна оставаться включённой, иначе Valorant не запустится.' 'warn' }
+    }
+    if ($m) {
+        Add-HwRow ('— МОНИТОРИНГ (' + [int]$m.Seconds + ' с) —') '' '' 'head'
+        $cs = 'ok'
+        if ([double]$m.CpuAvg -ge 85) { $cs = 'bad' } elseif ([double]$m.CpuAvg -ge 70) { $cs = 'warn' }
+        Add-HwRow 'Процессор' ('в среднем ' + $m.CpuAvg + '%, пик ' + $m.CpuPeak + '%, самое занятое ядро ' + $m.HotAvg + '%') '' $cs
+        if ($m.GpuAvailable) { Add-HwRow 'Видеокарта (3D)' ('в среднем ' + $m.GpuAvg + '%, пик ' + $m.GpuPeak + '%, видеопамять до ' + $m.VramGB + ' ГБ') '' 'info' }
+        else { Add-HwRow 'Видеокарта (3D)' 'не измерено' 'Нужны Windows 10 1709+ и современный драйвер.' 'info' }
+        $ms = 'ok'
+        if ([double]$m.RamAvg -ge 90) { $ms = 'bad' } elseif ([double]$m.RamAvg -ge 80) { $ms = 'warn' }
+        Add-HwRow 'Оперативная память' ('занято в среднем ' + $m.RamAvg + '%') '' $ms
+        $ds = 'ok'
+        if ([double]$m.DiskAvg -ge 90) { $ds = 'bad' } elseif ([double]$m.DiskAvg -ge 70) { $ds = 'warn' }
+        Add-HwRow 'Диск' ('активность ' + $m.DiskAvg + '%, очередь ' + $m.DiskQ) '' $ds
+        if ($m.TopGpuName) { Add-HwRow 'Больше всего грузит видеокарту' ($m.TopGpuName + ' (' + $m.TopGpuPct + '%)') 'Скорее всего, это ваша игра.' 'info' }
+        $tc = (@($m.TopCpu) | ForEach-Object { $_.Name + ' ' + $_.Pct + '%' }) -join ', '
+        if ($tc) { Add-HwRow 'Больше всего грузят процессор' $tc '' 'info' }
+        $tm = (@($m.TopMem) | ForEach-Object { $_.Name + ' ' + $_.MB + ' МБ' }) -join ', '
+        if ($tm) { Add-HwRow 'Больше всего занимают памяти' $tm '' 'info' }
+        $bn = Get-Bottleneck $m
+        Add-HwRow 'ВЫВОД' 'Что ограничивает производительность' $bn.Text $bn.State
+    }
+    if ($sat) {
+        Add-HwRow '— ТЕСТ WINSAT (шкала до 9,9) —' '' '' 'head'
+        foreach ($row in @(
+                @('Процессор', $sat.Cpu), @('Память', $sat.Mem), @('Графика (рабочий стол)', $sat.Gfx),
+                @('Игровая графика (3D)', $sat.D3D), @('Диск', $sat.Disk), @('Общая оценка', $sat.Level))) {
+            $v = [double]$row[1]
+            if ($v -ge 7.0) { $st = 'ok'; $nt = 'Высокий уровень.' } elseif ($v -ge 5.5) { $st = 'info'; $nt = 'Средний уровень.' } else { $st = 'warn'; $nt = 'Слабое место компьютера.' }
+            Add-HwRow $row[0] ([string]$v) $nt $st
+        }
+    }
+    if (-not $hw -and -not $m -and -not $sat) {
+        Add-HwRow 'Нет данных' 'Нажмите «Анализировать ПК»' '' 'info'
+    }
+    $lvH.EndUpdate()
+}
+
+# ---------- подбор настроек под компьютер ----------
+function Get-Recommendations($hw, $mon) {
+    $byId = @{}
+    foreach ($t in $script:Tweaks) { $byId[$t.Id] = $t }
+    $ids = New-Object System.Collections.ArrayList
+    $why = @{}
+    function Add-Rec([string]$id, [string]$reason) {
+        if ($byId.ContainsKey($id) -and -not $why.ContainsKey($id)) { $why[$id] = $reason; [void]$ids.Add($id) }
+    }
+    $win11 = $true
+    $laptop = $false
+    $ram = 0.0
+    $cores = 0
+    $gaming = $false
+    $hdd = $false
+    $ssd = $false
+    if ($hw) {
+        $win11 = ([int]$hw.OsBuild -ge 22000)
+        $laptop = [bool]$hw.IsLaptop
+        $ram = [double]$hw.RamGB
+        $cores = [int]$hw.Cores
+        $gaming = (@($hw.Launchers).Count -gt 0) -or [bool]$hw.HasDGpu
+        $hdd = ($hw.DiskKind -eq 'HDD')
+        $ssd = ($hw.DiskKind -eq 'SSD' -or $hw.DiskKind -eq 'NVMe SSD')
+    }
+    $win11Only = @('widgets', 'copilot', 'endtask', 'recall', 'recallblock', 'clicktodo', 'taskleft', 'ctxmenu', 'recommended', 'navhome', 'navgallery')
+    # основа: безопасный профиль
+    foreach ($t in $script:Tweaks) {
+        if ([int]$t.Level -eq 1) {
+            if ($hw -and -not $win11 -and ($win11Only -contains $t.Id)) { continue }
+            Add-Rec $t.Id $t.Desc
+        }
+    }
+    foreach ($sv in @('svc_MapsBroker', 'svc_Fax', 'svc_AJRouter', 'svc_WMPNetworkSvc', 'svc_wisvc')) {
+        Add-Rec $sv 'Служба не нужна большинству пользователей: меньше фоновых процессов.'
+    }
+    if ($hw) {
+        if ($gaming) {
+            Add-Rec 'gamemode' 'Игровой режим даёт играм приоритет и не даёт Windows Update мешать во время игры.'
+            Add-Rec 'gamedvr' 'Фоновая запись игр занимает видеокодер и диск; для обычной игры она не нужна.'
+            Add-Rec 'gamebar' 'Оверлей Game Bar конфликтует с другими оверлеями и добавляет нагрузку.'
+            Add-Rec 'sysresp' 'Игре и мультимедиа достаётся больше процессорного времени (MMCSS 10%).'
+            if ($cores -gt 0 -and $cores -le 8) { Add-Rec 'defcpu' ('Процессор на ' + $cores + ' ядер: сканирование Defender не должно отнимать мощность в играх.') }
+            if (-not $laptop) {
+                Add-Rec 'power' 'Настольный ПК: максимальная производительность без экономии энергии.'
+                Add-Rec 'usbsuspend' 'Мышь и клавиатура не «засыпают» (при питании от сети).'
+            }
+            if ($hw.GpuModern -and $win11) { Add-Rec 'hags' 'Современная видеокарта: аппаратное планирование GPU обычно снижает задержки (если появятся микрофризы, отключите).' }
+        }
+        if ($ram -gt 0 -and $ram -le 8.5) {
+            foreach ($id in @('bgapps', 'edge', 'vfx', 'transparency', 'startdelay', 'storsense')) { Add-Rec $id ('Мало ОЗУ (' + $ram + ' ГБ): меньше фоновых программ и эффектов освобождает память.') }
+        }
+        if ($hdd) {
+            foreach ($id in @('lastaccess', 'startdelay', 'vfx', 'bgapps')) { Add-Rec $id 'Жёсткий диск: меньше лишних обращений к диску и фоновой работы.' }
+        }
+        if ($ssd) { Add-Rec 'lastaccess' 'SSD: меньше лишних записей при чтении файлов.' }
+        if ($cores -gt 0 -and $cores -le 4) {
+            foreach ($id in @('defcpu', 'vfx', 'transparency', 'teltasks', 'diagtrack', 'bgapps', 'edge')) { Add-Rec $id ('Процессор на ' + $cores + ' ядра: нужно освободить как можно больше мощности.') }
+        }
+        if ($win11) {
+            Add-Rec 'clicktodo' 'Лишние ИИ-функции Windows 11 расходуют ресурсы.'
+            Add-Rec 'recall' 'Лишние ИИ-функции Windows 11 расходуют ресурсы и собирают данные.'
+        }
+    }
+    if ($mon) {
+        $cpuBusy = ([double]$mon.CpuAvg -ge 80) -or ([double]$mon.HotAvg -ge 92)
+        $gpuBusy = ($mon.GpuAvailable -and ([double]$mon.GpuAvg -ge 85))
+        if ($cpuBusy -and -not $gpuBusy) {
+            foreach ($id in @('teltasks', 'diagtrack', 'startdelay', 'bgapps', 'edge', 'defcpu')) { Add-Rec $id 'Замер: процессор перегружен, видеокарта простаивает. Убираем фоновую нагрузку.' }
+            if ($hw -and -not $laptop) {
+                Add-Rec 'power' 'Замер: процессор перегружен, нужен максимальный режим питания.'
+                Add-Rec 'powerthrottle' 'Замер: процессор перегружен, не даём Windows урезать ресурсы процессам.'
+            }
+        }
+        if ($gpuBusy) {
+            foreach ($id in @('gamemode', 'gamedvr', 'gamebar')) { Add-Rec $id 'Замер: видеокарта загружена на предел, убираем лишнюю нагрузку игровых служб.' }
+        }
+        if ([double]$mon.RamAvg -ge 85) {
+            foreach ($id in @('bgapps', 'edge', 'startdelay', 'vfx', 'transparency')) { Add-Rec $id 'Замер: оперативная память почти исчерпана, освобождаем её.' }
+        }
+    }
+    $res = @()
+    foreach ($id in $ids) {
+        $st = $false
+        if ($script:origState.ContainsKey($id)) { $st = [bool]$script:origState[$id] }
+        if (-not $st) { $res += @{ Tweak = $byId[$id]; Reason = [string]$why[$id] } }
+    }
+    return $res
+}
+
+function Update-Recommendations {
+    $recs = @(Get-Recommendations $script:HwProfile $script:MonProfile)
+    $lvR.BeginUpdate()
+    $lvR.Items.Clear()
+    foreach ($r in $recs) {
+        $it = New-Object System.Windows.Forms.ListViewItem($r.Tweak.Name)
+        [void]$it.SubItems.Add($r.Reason)
+        $it.Tag = $r.Tweak
+        $it.Checked = $true
+        [void]$lvR.Items.Add($it)
+    }
+    if ($recs.Count -eq 0) {
+        $it = New-Object System.Windows.Forms.ListViewItem('Все подходящие настройки уже применены')
+        [void]$it.SubItems.Add('Для вашего компьютера больше ничего подбирать не нужно.')
+        $it.Tag = $null
+        [void]$lvR.Items.Add($it)
+    }
+    $lvR.EndUpdate()
+}
+
+function Apply-Recommended {
+    $sel = @($lvR.Items | Where-Object { $_.Checked -and $_.Tag })
+    if ($sel.Count -eq 0) { Show-Msg 'Нет отмеченных рекомендаций. Сначала нажмите «Анализировать ПК».'; return }
+    $changes = @()
+    foreach ($it in $sel) { $changes += , @($it.Tag, $true) }
+    Invoke-ApplyChanges $changes
+}
+
+function Start-Analysis {
+    Write-Log 'Анализ ПК...'
+    Start-Bg -Title 'Определяю характеристики и проверяю скорость диска...' -Work {
+        param($Req)
+        $Sync.Progress = 'Определяю характеристики компьютера...'
+        $hw = Get-HwProfile
+        $Sync.Progress = 'Проверяю скорость записи на системный диск...'
+        $hw.DiskWriteMBs = Test-DiskWrite 192
+        $Sync.Result = $hw
+    } -OnDone {
+        $r = $script:Sync.Result
+        if ($r) {
+            $script:HwProfile = $r
+            Render-Analysis
+            Update-Recommendations
+            Write-Log 'Анализ завершён. Рекомендации обновлены.'
+        }
+    }
+}
+
+function Start-Monitor {
+    $sec = [int]$nudAn.Value
+    Write-Log ('Мониторинг ' + $sec + ' с...')
+    Start-Bg -Title ('Мониторинг ' + $sec + ' с...') -Data @{ Sec = $sec } -Work {
+        param($Req)
+        $Sync.Result = Invoke-LoadSample $Req.Sec
+    } -OnDone {
+        $r = $script:Sync.Result
+        if ($r -and [int]$r.Seconds -gt 0) {
+            $script:MonProfile = $r
+            Render-Analysis
+            Update-Recommendations
+            Write-Log 'Мониторинг завершён.'
+        } else { Show-Msg 'Измерение не выполнено (отменено или нет данных).' 'Warning' }
+    }
+}
+
+function Start-WinSat {
+    if (-not (Ask-Yes 'Запустить тест производительности Windows (WinSAT)? Он займёт 2–4 минуты и нагрузит компьютер. Ноутбук должен быть подключён к питанию.')) { return }
+    Write-Log 'Запуск WinSAT...'
+    Start-Bg -Title 'WinSAT: измерение производительности...' -Work {
+        param($Req)
+        $Sync.Result = Invoke-WinSat
+    } -OnDone {
+        $r = $script:Sync.Result
+        if ($r -and $r.Scores -and $r.Scores.Ok) {
+            $script:SatScores = $r.Scores
+            Render-Analysis
+            Write-Log 'WinSAT завершён.'
+        } elseif ($r -and $r.Cancelled) { Write-Log 'WinSAT отменён.' }
+        else { Show-Msg 'WinSAT не вернул результат. Подключите ноутбук к питанию и повторите; тест может быть недоступен на этой системе.' 'Warning' }
+    }
+}
+
+$btnAnRun.Add_Click({ Start-Analysis })
+$btnAnMon.Add_Click({ Start-Monitor })
+$btnAnSat.Add_Click({ Start-WinSat })
+$btnAnApply.Add_Click({ Apply-Recommended })
+Render-Analysis
+
+# ==========================================================================
+#  МЕНЮ СЛЕВА И СБОРКА ОКНА
+# ==========================================================================
+function New-AppBitmap([int]$size = 64) {
+    $bmp = New-Object System.Drawing.Bitmap($size, $size)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+    $k = $size / 64.0
+    $d = 28.0 * $k
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path.AddArc([single](2 * $k), [single](2 * $k), [single]$d, [single]$d, 180, 90)
+    $path.AddArc([single](62 * $k - $d), [single](2 * $k), [single]$d, [single]$d, 270, 90)
+    $path.AddArc([single](62 * $k - $d), [single](62 * $k - $d), [single]$d, [single]$d, 0, 90)
+    $path.AddArc([single](2 * $k), [single](62 * $k - $d), [single]$d, [single]$d, 90, 90)
+    $path.CloseFigure()
+    $b1 = New-Object System.Drawing.SolidBrush($script:Pal.Accent)
+    $g.FillPath($b1, $path)
+    $pts = [System.Drawing.PointF[]]@(
+        (New-Object System.Drawing.PointF([single](36 * $k), [single](8 * $k))),
+        (New-Object System.Drawing.PointF([single](16 * $k), [single](36 * $k))),
+        (New-Object System.Drawing.PointF([single](29 * $k), [single](36 * $k))),
+        (New-Object System.Drawing.PointF([single](24 * $k), [single](56 * $k))),
+        (New-Object System.Drawing.PointF([single](48 * $k), [single](26 * $k))),
+        (New-Object System.Drawing.PointF([single](34 * $k), [single](26 * $k))))
+    $bb = New-Object System.Drawing.SolidBrush($script:Pal.AccentFore)
+    $g.FillPolygon($bb, $pts)
+    $bb.Dispose()
+    $b1.Dispose(); $path.Dispose(); $g.Dispose()
+    return $bmp
+}
+
+$menuFont = New-Object System.Drawing.Font('Segoe UI', 10.5)
+$script:HasIcons = $false
+try { $script:HasIcons = [bool]((New-Object System.Drawing.Text.InstalledFontCollection).Families | Where-Object { $_.Name -eq 'Segoe MDL2 Assets' }) } catch {}
+$script:IconFont = $null
+if ($script:HasIcons) { $script:IconFont = New-Object System.Drawing.Font('Segoe MDL2 Assets', 12) }
+$script:MenuGlyphs = @(0xE80F, 0xE9D9, 0xE721, 0xE713, 0xE74D, 0xE8B7, 0xE8C8, 0xE71D, 0xE7E8, 0xE90F, 0xE897)
+$menuLabels = @{
+    'Оптимизация системы' = 'Оптимизация'; 'Удаление лишних приложений' = 'Лишние приложения'
+    'Советы и безопасность' = 'Советы'; 'Дубликаты файлов' = 'Дубликаты'
+}
+
+$script:Pages = @($pgHome, $pgDiag, $pgAn, $tabOpt, $tabClean, $pgLarge, $pgDup, $tabApps, $tabStart, $tabMaint, $tabTips)
+
+$content = New-Object System.Windows.Forms.Panel
+$content.Dock = 'Fill'
+$content.BackColor = $script:Pal.Back
+foreach ($pg in $script:Pages) { $content.Controls.Add($pg) }
+
+# общий заголовок раздела (один на все страницы)
+$hdr = New-Object System.Windows.Forms.Panel
+$hdr.Dock = 'Top'
+$hdr.Height = 88
+$hdr.BackColor = $script:Pal.Back
+$hdrLine = New-Object System.Windows.Forms.Panel
+$hdrLine.Dock = 'Bottom'
+$hdrLine.Height = 1
+$hdrLine.BackColor = $script:Pal.Line
+$hdrTitle = New-Object System.Windows.Forms.Label
+$hdrTitle.AutoSize = $true
+$hdrTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 19)
+$hdrTitle.ForeColor = $script:Pal.Text
+$hdrTitle.Location = New-Object System.Drawing.Point(24, 12)
+$hdrSub = New-Object System.Windows.Forms.Label
+$hdrSub.AutoSize = $false
+$hdrSub.ForeColor = $script:Pal.Muted
+$hdrSub.Location = New-Object System.Drawing.Point(26, 52)
+$hdrSub.Size = New-Object System.Drawing.Size(900, 32)
+$hdrSub.Anchor = 'Top, Left, Right'
+$hdr.Controls.AddRange(@($hdrLine, $hdrTitle, $hdrSub))
+$content.Controls.Add($hdr)
+
+# строка состояния фоновой операции: журнал, прогресс, текст и кнопка «Отмена»
+$statusBar = New-Object System.Windows.Forms.Panel
+$statusBar.Dock = 'Bottom'
+$statusBar.Height = 34
+$statusBar.BackColor = $script:Pal.Card
+$sbLine = New-Object System.Windows.Forms.Panel
+$sbLine.Dock = 'Top'
+$sbLine.Height = 1
+$sbLine.BackColor = $script:Pal.Line
+$btnLog = New-Btn 'Журнал ▸' 100 'default'
+$btnLog.Size = New-Object System.Drawing.Size(96, 24)
+$btnLog.Location = New-Object System.Drawing.Point(10, 5)
+$prog = New-Object System.Windows.Forms.Panel
+$prog.Size = New-Object System.Drawing.Size(120, 6)
+$prog.Location = New-Object System.Drawing.Point(120, 14)
+$prog.BackColor = $script:Pal.Card
+$prog.Visible = $false
+try { $prog.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($prog, $true, $null) } catch {}
+$prog.Add_Paint({
+    param($sender, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $w = $sender.Width - 1
+    $h = $sender.Height - 1
+    $track = New-RoundPath 0 0 $w $h ($h / 2.0)
+    $tb = New-Object System.Drawing.SolidBrush($script:Pal.Track)
+    $g.FillPath($tb, $track)
+    $tb.Dispose()
+    # бегущий сегмент с плавным разгоном и торможением
+    $ph = ($script:FxClock.Elapsed.TotalMilliseconds / 1200.0) % 1.0
+    $eased = 0.5 - 0.5 * [Math]::Cos([Math]::PI * $ph)
+    $segW = [double]$w * 0.38
+    $x = -$segW + $eased * ($w + $segW)
+    $g.SetClip($track)
+    $sb = New-Object System.Drawing.SolidBrush($script:Pal.Accent)
+    $g.FillRectangle($sb, [single]$x, 0, [single]$segW, $sender.Height)
+    $sb.Dispose()
+    $g.ResetClip()
+    $track.Dispose()
+})
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.AutoSize = $false
+$lblStatus.ForeColor = $script:Pal.Muted
+$lblStatus.Location = New-Object System.Drawing.Point(250, 9)
+$lblStatus.Size = New-Object System.Drawing.Size(560, 20)
+$lblStatus.Anchor = 'Top, Left, Right'
+$btnCancel = New-Btn 'Отмена' 90 'danger'
+$btnCancel.Size = New-Object System.Drawing.Size(84, 24)
+$btnCancel.Location = New-Object System.Drawing.Point(($statusBar.Width - 94), 5)
+$btnCancel.Anchor = 'Top, Right'
+$btnCancel.Visible = $false
+$btnCancel.Add_Click({ Play-Sound 'back'; Write-Log 'Отмена операции...'; Stop-BgNow })
+$btnLog.Add_Click({
+    $script:txtLog.Visible = -not $script:txtLog.Visible
+    if ($script:txtLog.Visible) { $script:btnLog.Text = 'Журнал ▾' } else { $script:btnLog.Text = 'Журнал ▸' }
+})
+$statusBar.Controls.AddRange(@($sbLine, $btnLog, $prog, $lblStatus, $btnCancel))
+
+$right = New-Object System.Windows.Forms.Panel
+$right.Dock = 'Fill'
+$right.Controls.Add($content)
+$right.Controls.Add($statusBar)
+$txtLog.Visible = $false
+$right.Controls.Add($txtLog)
+
+# боковое меню: собственный элемент с двойной буферизацией (стандартный ListBox мерцал при наведении)
+$script:MenuLabels = @()
+foreach ($pg in $script:Pages) {
+    $t = [string]$pg.Tag.Title
+    if ($menuLabels.ContainsKey($t)) { $t = $menuLabels[$t] }
+    $script:MenuLabels += $t
+}
+$script:MenuItemH = [int](46 * $script:Scale)
+$script:MenuSelected = -1
+$script:MenuHov = New-Object 'double[]' $script:Pages.Count
+$script:MenuSel = New-Object 'double[]' $script:Pages.Count
+
+$menu = New-Object System.Windows.Forms.Panel
+$menu.Dock = 'Fill'
+$menu.BackColor = $script:Pal.SideBack
+$menu.Cursor = [System.Windows.Forms.Cursors]::Hand
+try {
+    $bfl = [System.Reflection.BindingFlags]'Instance,NonPublic'
+    $menu.GetType().GetProperty('DoubleBuffered', $bfl).SetValue($menu, $true, $null)
+    [void]$menu.GetType().GetMethod('SetStyle', $bfl).Invoke($menu, @([System.Windows.Forms.ControlStyles]::ResizeRedraw, $true))
+} catch {}
+
+function Get-MenuItemRect([int]$i) {
+    return (New-Object System.Drawing.Rectangle(0, ($i * $script:MenuItemH), $script:menu.ClientSize.Width, $script:MenuItemH))
+}
+function Get-MenuIndexAt([int]$y) {
+    $i = [int][Math]::Floor($y / [double]$script:MenuItemH)
+    if ($i -lt 0 -or $i -ge $script:MenuLabels.Count) { return -1 }
+    return $i
+}
+function Draw-MenuItem($g, [int]$i, $bnd) {
+    $hov = [double]$script:MenuHov[$i]
+    $selp = [double]$script:MenuSel[$i]
+    $pillCol = Blend-Color (Blend-Color $script:Pal.SideBack $script:Pal.SideHover $hov) $script:Pal.SideSel $selp
+    $mx = [int](10 * $script:Scale)
+    $my = [int](3 * $script:Scale)
+    $path = New-RoundPath ($bnd.X + $mx) ($bnd.Y + $my) ($bnd.Width - 2 * $mx) ($bnd.Height - 2 * $my) 10
+    $pb = New-Object System.Drawing.SolidBrush($pillCol)
+    $g.FillPath($pb, $path)
+    $pb.Dispose()
+    $path.Dispose()
+    if ($selp -gt 0.02) {
+        $ab = New-Object System.Drawing.SolidBrush($script:Pal.Accent)
+        $bh = [int](($bnd.Height - 2 * $my - 14 * $script:Scale) * $selp)
+        $bw = [int]([Math]::Max(1, 3 * $script:Scale))
+        $by = $bnd.Y + [int](($bnd.Height - $bh) / 2)
+        $g.FillRectangle($ab, ($bnd.X + $mx), $by, $bw, $bh)
+        $ab.Dispose()
+    }
+    $fore = Blend-Color (Blend-Color $script:Pal.SideFore $script:Pal.Text $hov) $script:Pal.Accent $selp
+    $x0 = $bnd.X + $mx + [int](16 * $script:Scale) + [int](3 * $script:Scale * $hov)
+    if ($script:HasIcons -and $i -lt $script:MenuGlyphs.Count) {
+        $ir = New-Object System.Drawing.Rectangle($x0, $bnd.Y, [int](30 * $script:Scale), $bnd.Height)
+        $glyph = [string][char][int]$script:MenuGlyphs[$i]
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $glyph, $script:IconFont, $ir, $fore, $pillCol, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, NoPadding')
+        $x0 += [int](36 * $script:Scale)
+    }
+    $rect = New-Object System.Drawing.Rectangle($x0, $bnd.Y, ($bnd.Right - $x0 - $mx - 4), $bnd.Height)
+    [System.Windows.Forms.TextRenderer]::DrawText($g, [string]$script:MenuLabels[$i], $menuFont, $rect, $fore, $pillCol, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis, NoPadding')
+}
+$menu.Add_Paint({
+    param($sender, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear($script:Pal.SideBack)
+    for ($i = 0; $i -lt $script:MenuLabels.Count; $i++) {
+        $r = Get-MenuItemRect $i
+        if ($e.ClipRectangle.IntersectsWith($r)) { Draw-MenuItem $g $i $r }
+    }
+})
+$menu.Add_MouseMove({
+    param($sender, $e)
+    $i = Get-MenuIndexAt $e.Y
+    if ($i -ne $script:MenuHoverIdx) {
+        $script:MenuHoverIdx = $i
+        if ($i -ge 0 -and $i -ne $script:MenuSelected) { Play-Sound 'hover' }
+    }
+})
+$menu.Add_MouseLeave({ $script:MenuHoverIdx = -1 })
+$menu.Add_MouseDown({
+    param($sender, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        $i = Get-MenuIndexAt $e.Y
+        if ($i -ge 0) { Set-MenuSelected $i }
+    }
+})
+
+$brand = New-Object System.Windows.Forms.Panel
+$brand.Dock = 'Top'
+$brand.Height = 88
+$brand.BackColor = $script:Pal.SideBack
+$brandPic = New-Object System.Windows.Forms.PictureBox
+$brandPic.Image = New-AppBitmap 96
+$brandPic.SizeMode = 'Zoom'
+$brandPic.Size = New-Object System.Drawing.Size(40, 40)
+$brandPic.Location = New-Object System.Drawing.Point(20, 24)
+$brandPic.BackColor = $script:Pal.SideBack
+$brandTitle = New-Object System.Windows.Forms.Label
+$brandTitle.AutoSize = $true
+$brandTitle.Text = 'Оптимизатор'
+$brandTitle.ForeColor = $script:Pal.Text
+$brandTitle.BackColor = $script:Pal.SideBack
+$brandTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
+$brandTitle.Location = New-Object System.Drawing.Point(68, 22)
+$brandSub = New-Object System.Windows.Forms.Label
+$brandSub.AutoSize = $true
+$brandSub.Text = 'Windows 10 / 11'
+$brandSub.ForeColor = $script:Pal.Muted
+$brandSub.BackColor = $script:Pal.SideBack
+$brandSub.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+$brandSub.Location = New-Object System.Drawing.Point(70, 48)
+$brand.Controls.AddRange(@($brandPic, $brandTitle, $brandSub))
+
+$verBar = New-Object System.Windows.Forms.Panel
+$verBar.Dock = 'Bottom'
+$verBar.Height = 30
+$verBar.BackColor = $script:Pal.SideBack
+$verLbl = New-Object System.Windows.Forms.Label
+$verLbl.Dock = 'Fill'
+$verLbl.Text = '  Версия 1.0'
+$verLbl.TextAlign = 'MiddleLeft'
+$verLbl.ForeColor = $script:Pal.Muted
+$verLbl.BackColor = $script:Pal.SideBack
+$verLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+# водяной знак автора рядом с версией
+$byLbl = New-Object System.Windows.Forms.Label
+$byLbl.Dock = 'Right'
+$byLbl.AutoSize = $false
+$byLbl.Width = 118
+$byLbl.Text = 'by Timortamm'
+$byLbl.TextAlign = 'MiddleRight'
+$byLbl.Padding = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+$byLbl.ForeColor = (Blend-Color $script:Pal.Muted $script:Pal.Accent 0.55)
+$byLbl.BackColor = $script:Pal.SideBack
+$byLbl.Font = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Italic)
+$verBar.Controls.Add($verLbl)
+$verBar.Controls.Add($byLbl)
+
+$side = New-Object System.Windows.Forms.Panel
+$side.Dock = 'Left'
+$side.Width = 240
+$side.BackColor = $script:Pal.SideBack
+$side.Controls.Add($menu)
+$side.Controls.Add($verBar)
+$side.Controls.Add($brand)
+
+function Go-Page([string]$title) {
+    for ($k = 0; $k -lt $script:Pages.Count; $k++) {
+        if ($script:Pages[$k].Tag.Title -eq $title) { Set-MenuSelected $k; return }
+    }
+}
+function Show-Page([int]$i) {
+    if ($i -lt 0 -or $i -ge $script:Pages.Count) { return }
+    $snap = $null
+    if ($script:UiReady -and $script:FxAnim) { $snap = New-ScreenSnap $script:content }
+    for ($k = 0; $k -lt $script:Pages.Count; $k++) { $script:Pages[$k].Visible = ($k -eq $i) }
+    if ([string]$script:Pages[$i].Tag.Title -ne 'Обслуживание') { $script:MaintCapture = $false }
+    Set-NativeTheme
+    $script:hdrTitle.Text = [string]$script:Pages[$i].Tag.Title
+    $script:hdrSub.Text = [string]$script:Pages[$i].Tag.Subtitle
+    if ($snap) { Start-Fade $script:content $snap 170 $false ([int](18 * $script:Scale)) }
+    switch ($script:Pages[$i].Tag.Title) {
+        'Главная' { Refresh-Home }
+        'Удаление лишних приложений' { if ($lvA.Items.Count -eq 0) { Scan-Apps } }
+        'Автозагрузка' { Refresh-Startup }
+    }
+}
+function Set-MenuSelected([int]$i) {
+    if ($i -lt 0 -or $i -ge $script:Pages.Count) { return }
+    if ($i -eq $script:MenuSelected) { return }
+    $script:MenuSelected = $i
+    if ($script:UiReady) { Play-Sound 'select' }
+    Show-Page $i
+}
+
+$form.MinimumSize = New-Object System.Drawing.Size(1000, 640)
+$form.Controls.Add($right)
+$form.Controls.Add($side)
+try { $form.Icon = [System.Drawing.Icon]::FromHandle((New-AppBitmap 64).GetHicon()) } catch {}
+$form.Add_FormClosing({
+    $script:Sync.Cancel = $true
+    try { $script:bgTimer.Stop() } catch {}
+    try { $script:fxTimer.Stop() } catch {}
+    try { [void][Native.Win]::timeEndPeriod(1) } catch {}
+    Stop-Fade
+    if ($script:Bg) { try { [void]$script:Bg.PS.BeginStop($null, $null) } catch {} }
+    try { if ($script:BgRs) { [void]$script:BgRs.CloseAsync() } } catch {}   # без ожидания, чтобы окно закрывалось сразу
+})
+
+# таймер окна: выводит журнал из фоновых потоков и забирает результат завершённых операций
+$script:bgTimer = New-Object System.Windows.Forms.Timer
+$script:bgTimer.Interval = 150
+$script:bgTimer.Add_Tick({
+    try {
+        $line = $null
+        $n = 0
+        while ($n -lt 200 -and $script:LogQ.TryDequeue([ref]$line)) {
+            $script:txtLog.AppendText($line + [Environment]::NewLine)
+            if ($script:MaintCapture -and $script:txtMaintOut) { $script:txtMaintOut.AppendText($line + [Environment]::NewLine) }
+            $n++
+        }
+        if ($script:Bg) {
+            if (-not $script:Bg.Silent -and $script:Sync.Progress) { $script:lblStatus.Text = [string]$script:Sync.Progress }
+            if ($script:Bg.Handle.IsCompleted) { Complete-Bg }
+        }
+    } catch {}
+})
+$script:bgTimer.Start()
+
+# таймер анимаций (~60 кадров в секунду) и проверка готовности звуков
+$script:fxTimer = New-Object System.Windows.Forms.Timer
+[void][Native.Win]::timeBeginPeriod(1)
+$script:fxTimer.Interval = 8
+$script:fxTimer.Add_Tick({ try { Step-Anims; Check-SoundGen } catch {} })
+$script:fxTimer.Start()
+
+$script:FxAnim = ((Get-Setting 'anim' '1') -ne '0')
+$script:FxSound = ((Get-Setting 'sound' '1') -ne '0')
+Set-SwitchState $swAnim $script:FxAnim $true
+Set-SwitchState $swSnd $script:FxSound $true
+Set-SwitchState $themeSwitch ($script:ThemeName -eq 'dark') $true
+# цвета по умолчанию у полей ввода и подписей приводим к текущей теме
+$m0 = @{}
+$m0[[int][System.Drawing.SystemColors]::ControlText.ToArgb()] = $script:Pal.Text
+Convert-Tree $form $m0
+
+$form.Add_Shown({
+    Set-NativeTheme
+    # консоль остаётся видимой при запуске (чтобы были видны ошибки), после старта окна прячем её
+    try { [void][Native.Win]::ShowWindow([Native.Win]::GetConsoleWindow(), 0) } catch {}
+    # окно не больше рабочей области экрана
+    try {
+        $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        if ($form.Width -gt $wa.Width) { $form.Width = $wa.Width - 20 }
+        if ($form.Height -gt $wa.Height) { $form.Height = $wa.Height - 20 }
+        $form.Left = $wa.Left + [int](($wa.Width - $form.Width) / 2)
+        $form.Top = $wa.Top + [int](($wa.Height - $form.Height) / 2)
+    } catch {}
+    Write-Log 'Оптимизатор Windows запущен. Выберите раздел в меню слева.'
+    try { Initialize-BgRunspace } catch {}
+    Refresh-Tweaks
+    Start-SoundGen
+    Set-MenuSelected 0
+    $script:UiReady = $true
+    if ($script:SoundsReady) { Play-Sound 'start' }
+})
+
+try {
+    [void]$form.ShowDialog()
+} catch {
+    [System.Windows.Forms.MessageBox]::Show(('Ошибка: ' + $_.Exception.Message), 'Оптимизатор Windows') | Out-Null
+}
