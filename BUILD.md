@@ -4,7 +4,7 @@
 
 ## Подготовка
 
-В корне должны находиться `Build-Exe.ps1`, `WinOptimizer.ps1`, `Core\TweakState.ps1`, `Core\Localization.ps1`, `Core\FileSearch.cs`, `Locales\ru.json` и `Locales\en.json`. Сохраните кодировку UTF-8 с BOM для PS1.
+В корне должны находиться `Build-Exe.ps1`, `WinOptimizer.ps1`, `Core\TweakState.ps1`, `Core\Localization.ps1`, `Tests\UiScenarios.ps1`, `Core\FileSearch.cs`, `Locales\ru.json` и `Locales\en.json`. Сохраните кодировку UTF-8 с BOM для PS1.
 
 ```powershell
 $PSVersionTable.PSVersion
@@ -36,6 +36,23 @@ powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\Build-Exe.ps1" -
 Get-Item .\WinOptimizer.exe | Select-Object Length,VersionInfo
 Get-FileHash .\WinOptimizer.exe -Algorithm SHA256
 ```
+
+## Проверка окна и поиска без изменения системы
+
+В тестовой ВМ запустите в Windows PowerShell из каталога сборки
+
+```powershell
+$exe = Join-Path $PWD 'WinOptimizer.exe'
+$run = Start-Process -FilePath $exe -ArgumentList '-UiTest' -PassThru -Wait
+$run.ExitCode
+$dir = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'WinOptimizer-test-*' |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content -LiteralPath (Join-Path $dir.FullName 'log.txt') -Encoding UTF8
+```
+
+Подтвердите UAC под той же учётной записью. Дождитесь закрытия окна. Код 17 и строки `QA` в журнале этого запуска означают успешную расширенную проверку. Для исходной версии запустите `powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File .\WinOptimizer.ps1 -UiTest` из корня проекта.
+
+Сценарий читает состояние настроек, создаёт собственные образцы, выполняет поиск, проверяет смену языка, отмену вывода, размеры элементов и диалоги. Временная папка со снимками PNG, звуками, журналом и файлами остаётся на диске. Обычный запуск выполняется без параметров.
 
 ## Если сборка остановилась
 
