@@ -52,6 +52,8 @@ function Set-UiLanguage([ValidateSet('ru','en')][string]$name) {
     try { Update-LocalizedControls $form } finally { $script:ChangingLanguage = $false }
     if ($script:LogHistory.Count) { $script:txtLog.Text = Get-UiText (($script:LogHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
     if ($script:MaintenanceHistory.Count) { $script:txtMaintOut.Text = Get-UiText (($script:MaintenanceHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
+    Update-LanguagePicker
+    Show-UpdateBanner
     Update-HomeLayout
     $menu.Invalidate()
     Set-Setting 'language' $name

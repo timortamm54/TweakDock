@@ -64,9 +64,11 @@ function Test-UiScenarios {
     Set-MenuSelected 0
     if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(60000)) { throw 'Home timeout' }
     Complete-Bg
+    Test-ReleaseBanner
     foreach ($zoom in 1,1.5) {
         if ($zoom -gt 1) {
             $script:Scale *= $zoom
+            $languageBox.Font=[Drawing.Font]::new($form.Font.FontFamily,($form.Font.Size*$zoom),$form.Font.Style)
             foreach ($panel in @($hero,$smartCard)+@($tlpActions.Controls)+@($tlpMetrics.Controls)) {
                 foreach ($c in $panel.Controls) {
                     if ($c -is [Windows.Forms.Label]) { $c.Font=[Drawing.Font]::new($c.Font.FontFamily,($c.Font.Size*$zoom),$c.Font.Style) }
@@ -82,6 +84,24 @@ function Test-UiScenarios {
                 if ($valDisk.Width -lt $mDiskCard.Width-$mDiskCard.Padding.Horizontal-3) { throw 'Metric width lost' }
                 if ($hdrSub.Right -gt $hdr.Width -or $hdrSub.Bottom -gt $hdr.Height) { throw 'Page header clipped' }
                 Save-UiProbe $homeBody "home-$lang-$zoom-$w"
+                if ($zoom -eq 1 -and $w -eq 1180) {
+                    $previous=@($valRam.Text,$valDisk.Text,$valUp.Text,$subUp.Text,$subRam.Text,$subDisk.Text,$mRam.Tag.Pct,$mDisk.Tag.Pct)
+                    $valRam.Text=(Format-Size 6.25GB)+'⟦Of⟧'+(Format-Size 16GB)
+                    $valDisk.Text=(Format-Size 94GB)+'⟦Of⟧'+(Format-Size 256GB)
+                    $valUp.Text='04:15'
+                    $subUp.Text='Windows 11'
+                    $subRam.Text='39%'
+                    $subDisk.Text='37%'
+                    $mRam.Tag.Pct=39
+                    $mDisk.Tag.Pct=37
+                    Update-Meter $mRam
+                    Update-Meter $mDisk
+                    Save-UiProbe $homeBody "preview-$lang"
+                    $valRam.Text,$valDisk.Text,$valUp.Text,$subUp.Text,$subRam.Text,$subDisk.Text,$mRam.Tag.Pct,$mDisk.Tag.Pct=$previous
+                    Update-Meter $mRam
+                    Update-Meter $mDisk
+                    Update-HomeLayout
+                }
                 foreach ($panel in @($hero,$smartCard)+@($tlpActions.Controls)+@($tlpMetrics.Controls)) {
                     foreach ($c in $panel.Controls) {
                         if ($c -isnot [Windows.Forms.Label]) { continue }
@@ -92,6 +112,7 @@ function Test-UiScenarios {
                 }
                 if ($heroSub.Bottom -gt $btnHero.Top) { throw 'Home overlap' }
                 if ($w -eq 920) {
+                    Test-LanguageMenu $lang $zoom
                     $dlg=New-OptimizerDialog ('⟦ReviewTheSafeProfileAndCreate⟧ ' * 100) 'Question'
                     try {
                         $dlg.Show($form)
@@ -107,4 +128,50 @@ function Test-UiScenarios {
             }
         }
     }
+}
+function Test-ReleaseBanner {
+    # Inject responses into the real worker. The UI test never contacts GitHub.
+    $script:FixtureBody='[{"tag_name":"v1.2.0","draft":false,"prerelease":false,"body":"## RU\n- Быстрый поиск\n- Улучшенные диалоги\n## EN\n- Faster search\n- Improved dialogs"}]'
+    function Read-ReleaseBytes { return ,[Text.Encoding]::UTF8.GetBytes('FIXTURE') }
+    $body=(Get-Command Read-ReleaseBytes).Definition.Replace('FIXTURE',$script:FixtureBody)
+    Set-Item Function:Read-ReleaseBytes -Value ([scriptblock]::Create($body))
+    Start-UpdateRequest
+    if (-not $script:UpdateJob.Handle.AsyncWaitHandle.WaitOne(15000)) {throw 'Update worker timeout'}
+    Receive-UpdateResult
+    if (-not $updateBanner.Visible -or $updateText.Text -notmatch 'Faster search') {throw 'Missing update banner'}
+    Set-UiLanguage 'ru'
+    if ($updateText.Text -notmatch 'Быстрый поиск' -or $downloadBtn.Right -gt $laterBtn.Left) {throw 'Banner localization'}
+    Save-UiProbe $updateBanner 'update-ru'
+    $laterBtn.PerformClick()
+    if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Deferral failed'}
+    Set-Item Function:Read-ReleaseBytes -Value {throw 'Simulated offline'}
+    Start-UpdateRequest
+    if (-not $script:UpdateJob.Handle.AsyncWaitHandle.WaitOne(15000)) {throw 'Offline timeout'}
+    Receive-UpdateResult
+    if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Offline UI failed'}
+    Write-Log 'QA banner, defer, offline PASS'
+}
+function Test-LanguageMenu($lang,$zoom) {
+    $homeBody.ScrollControlIntoView($fxRow)
+    $languageBox.PerformClick()
+    try {
+        $languageMenu.Refresh()
+        if (-not $languageMenu.Visible -or $languageBox.Right -gt $fxRow.Width -or $languageBox.Bottom -gt $fxRow.Height) {throw 'Language picker bounds'}
+        $screenBounds=[Windows.Forms.Screen]::FromControl($form).WorkingArea
+        if (-not $screenBounds.Contains($languageMenu.Bounds)) { throw 'Menu outside screen' }
+        foreach ($b in @($languageBox)+@($languagePanel.Controls)) {
+            $extent=[Windows.Forms.TextRenderer]::MeasureText($b.Text,$b.Font)
+            if ($extent.Width+6 -gt $b.Width -or $extent.Height+4 -gt $b.Height -or $b.Bottom -gt $b.Parent.Height -or $b.Right -gt $b.Parent.Width) { throw "Menu clipped $($b.Text) $($b.Bounds) $($b.Parent.Size)" }
+        }
+        Save-UiProbe $languagePanel "languages-$lang-$zoom"
+        Save-UiProbe $fxRow "effects-$lang-$zoom"
+        $choice=$languagePanel.Controls[(@('ru','en').IndexOf($lang))]
+        if ($choice.Tag.Kind -ne 'primary') {throw 'Active language'}
+        $other=$languagePanel.Controls[1-$choice.TabIndex]
+        $other.PerformClick()
+        if ($script:UiOptions.Language -eq $lang -or $languageMenu.Visible) {throw 'Language did not switch'}
+        Show-LanguagePicker
+        $choice.PerformClick()
+        if ($languageMenu.Visible -or $script:UiOptions.Language -ne $lang) { throw 'Language click failed' }
+    } finally { $languageMenu.Close(); $homeBody.AutoScrollPosition=[Drawing.Point]::Empty }
 }

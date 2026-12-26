@@ -36,6 +36,7 @@ trap {
     exit 1
 }
 . (Join-Path $PSScriptRoot 'Core/Localization.ps1')
+. (Join-Path $PSScriptRoot 'Core/Updates.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
@@ -1792,7 +1793,8 @@ function New-Btn([string]$text, [int]$w = 170, [string]$kind = 'default') {
         $br = New-Object System.Drawing.SolidBrush($bg)
         $g.FillPath($br, $path)
         $br.Dispose()
-        $pen = New-Object System.Drawing.Pen($bd, 1)
+        if ($t.Language -and $sender.Focused) { $pen=[Drawing.Pen]::new($script:Pal.Text,2) }
+        else { $pen = New-Object System.Drawing.Pen($bd, 1) }
         $g.DrawPath($pen, $path)
         $pen.Dispose()
         $path.Dispose()
@@ -2808,7 +2810,7 @@ function New-Card {
 $script:MetricFonts = @(foreach ($pt in 17,16,15,14,13,12,11,10,9,8) {
     New-Object Drawing.Font('Segoe UI Semibold', [single]$pt)
 })
-function Set-MetricFont($label,[int]$available = $label.ClientSize.Width) {
+function Set-MetricFont($label,[int]$available = ($label.ClientSize.Width-6)) {
     if ($label.Width -lt 1 -or $label.Text.Contains('⟦')) { return }
     foreach ($font in $script:MetricFonts) {
         if ([Windows.Forms.TextRenderer]::MeasureText($label.Text, $font).Width -le $available) { break }
@@ -2974,12 +2976,68 @@ $swSnd = New-Switch $true { param($on) Set-FxSound $on }
 $swSnd.Location = New-Object System.Drawing.Point(400, 10)
 $lblAnim.Add_Click({ Play-Sound 'toggle'; Set-SwitchState $script:swAnim (-not $script:swAnim.Tag.On); Set-FxAnim ([bool]$script:swAnim.Tag.On) })
 $lblSnd.Add_Click({ Play-Sound 'toggle'; Set-SwitchState $script:swSnd (-not $script:swSnd.Tag.On); Set-FxSound ([bool]$script:swSnd.Tag.On) })
-$languageBox = New-Object Windows.Forms.ComboBox
-$languageBox.DropDownStyle = 'DropDownList'
-[void]$languageBox.Items.Add('Русский')
-[void]$languageBox.Items.Add('English')
-$languageBox.Location = New-Object Drawing.Point(480, 8)
-$languageBox.Width = 105
+$languageBox=New-Btn '' 150
+$languageBox.Tag.Language=$true
+$languageBox.Location=[Drawing.Point]::new(480,8)
+$languageMenu=[Windows.Forms.ToolStripDropDown]::new()
+$languageMenu.Padding=[Windows.Forms.Padding]::new(1)
+$languagePanel=[Windows.Forms.Panel]::new()
+$languageHost=[Windows.Forms.ToolStripControlHost]::new($languagePanel)
+$languageHost.AutoSize=$false
+$languageHost.Margin=[Windows.Forms.Padding]::Empty
+[void]$languageMenu.Items.Add($languageHost)
+foreach ($code in 'ru','en') {
+    $choice=New-Btn '' 150
+    $choice.Tag.Code=$code
+    $choice.Tag.Language=$true
+    $choice.Add_Click({
+        param($sender,$eventArgs)
+        $languageMenu.Close()
+        Set-UiLanguage $sender.Tag.Code
+        [void]$languageBox.Focus()
+    })
+    $choice.Add_KeyDown({
+        param($sender,$e)
+        if ($e.KeyCode -in 'Up','Down') {
+            [void]$languagePanel.Controls[1-$sender.TabIndex].Focus()
+            $e.SuppressKeyPress=$true
+        }
+        if ($e.KeyCode -eq 'Escape') { $languageMenu.Close(); [void]$languageBox.Focus() }
+    })
+    $choice.TabIndex=$languagePanel.Controls.Count
+    $languagePanel.Controls.Add($choice)
+}
+function Update-LanguagePicker {
+    $languageMenu.BackColor=$script:Pal.Line
+    $languagePanel.BackColor=$script:Pal.Card
+    $w=[int](154*$script:Scale)
+    $h=[int](36*$script:Scale)
+    $pad=[int](5*$script:Scale)
+    $languageBox.Size=[Drawing.Size]::new($w,$h)
+    $languageHost.Size=[Drawing.Size]::new(($w+2*$pad),(2*$h+2*$pad))
+    foreach ($button in $languagePanel.Controls) {
+        $key=$button.Tag.Code
+        $active=$script:UiOptions.Language -eq $key
+        $caption=$key.ToUpperInvariant()+'   '+$script:Resources[$key].LanguageName
+        $button.Text=$caption
+        $button.Font=$languageBox.Font
+        $button.Tag.Kind=if ($active) {'primary'} else {'default'}
+        $button.SetBounds($pad,($pad+$button.TabIndex*$h),$w,$h)
+        Set-BtnTheme $button
+        if ($active) { $languageBox.Text=$caption+'   ▾' }
+    }
+    $languageBox.AccessibleName=Get-UiText '⟦LanguageSetting⟧'
+}
+function Show-LanguagePicker {
+    Update-LanguagePicker
+    $languageMenu.Show($languageBox,[Drawing.Point]::new(0,$languageBox.Height),'BelowRight')
+    [void]$languagePanel.Controls[(@('ru','en').IndexOf($script:UiOptions.Language))].Focus()
+}
+$languageBox.Add_Click({Show-LanguagePicker})
+$languageBox.Add_KeyDown({
+    param($sender,$e)
+    if ($e.KeyCode -in 'F4','Down') { Show-LanguagePicker; $e.SuppressKeyPress=$true }
+})
 $fxRow.Controls.Add($languageBox)
 $fxRow.Controls.AddRange(@($lblFx, $lblAnim, $swAnim, $lblSnd, $swSnd))
 # --- баннер-призыв (в стиле программы-образца) ---
@@ -3158,8 +3216,9 @@ function Update-HomeLayout {
         if (-not $narrow) { $btnSmart.Top=[int](($smartCard.Height-$smartCard.Padding.Vertical-$btnSmart.Height)/2) }
         Resize-HomeGrid $tlpMetrics $width $factor
         Resize-HomeGrid $tlpActions $width $factor
+        Update-LanguagePicker
         foreach ($row in $themeRow,$fxRow) {
-            $x=0; $y=$gap; $line=[int](32*$factor)
+            $x=0; $y=$gap; $line=[int](38*$factor)
             $parts = if ($row -eq $fxRow) { $lblFx,$lblAnim,$swAnim,$lblSnd,$swSnd,$languageBox } else { $lblTheme,$lblThLight,$themeSwitch,$lblThDark }
             foreach ($part in $parts) {
                 if ($x+$part.Width -gt $width) { $x=0; $y+=$line+$gap }
@@ -4838,6 +4897,42 @@ $statusBar.Add_Layout({
 $right = New-Object System.Windows.Forms.Panel
 $right.Dock = 'Fill'
 $right.Controls.Add($content)
+$updateTimer=[Windows.Forms.Timer]::new()
+$updateTimer.Interval=350
+$updateTimer.Add_Tick({Receive-UpdateResult})
+$updateBanner=[Windows.Forms.Panel]::new()
+$updateBanner.Dock='Bottom'
+$updateBanner.Visible=$false
+$updateBanner.BackColor=$script:Pal.Card
+$updateText=[Windows.Forms.Label]::new()
+$updateText.ForeColor=$script:Pal.Text
+$updateText.UseMnemonic=$false
+$updateText.AutoEllipsis=$true
+$downloadBtn=New-Btn '⟦DownloadRelease⟧' 114 'primary'
+$laterBtn=New-Btn '⟦LaterRelease⟧' 108
+$updateBanner.Controls.AddRange(@($updateText,$downloadBtn,$laterBtn))
+$updateBanner.Add_Layout({
+    $pad=[int](10*$script:Scale)
+    $bw=[int](116*$script:Scale)
+    $bh=[int](36*$script:Scale)
+    $cw=$updateBanner.ClientSize.Width
+    $stack=$cw -lt 650*$script:Scale
+    $tw=if ($stack) {$cw-2*$pad} else {$cw-4*$pad-2*$bw}
+    $th=[Math]::Max($bh,(Get-WrappedHeight $updateText $tw))
+    $y=if ($stack) {$th+$pad} else {$pad+[int](($th-$bh)/2)}
+    $updateText.SetBounds($pad,$pad,$tw,$th)
+    $laterBtn.SetBounds(($cw-$pad-$bw),$y,$bw,$bh)
+    $downloadBtn.SetBounds(($cw-2*$pad-2*$bw),$y,$bw,$bh)
+    $updateBanner.Height=[Math]::Max($updateText.Bottom,$laterBtn.Bottom)+$pad
+})
+$laterBtn.Add_Click({$script:Offer=$null; $updateBanner.Visible=$false})
+$downloadBtn.Add_Click({
+    if (-not $script:Offer.Asset) { Show-ManualUpdate '⟦UpdateNoAsset⟧'; return }
+    $downloadBtn.Enabled=$laterBtn.Enabled=$false
+    $downloadBtn.Text='⟦UpdateProgress⟧'
+    Start-UpdateRequest $script:Offer.Asset
+})
+$right.Controls.Add($updateBanner)
 $right.Controls.Add($statusBar)
 $txtLog.Visible = $false
 $right.Controls.Add($txtLog)
@@ -5103,8 +5198,7 @@ $m0 = @{}
 $m0[[int][System.Drawing.SystemColors]::ControlText.ToArgb()] = $script:Pal.Text
 Convert-Tree $form $m0
 
-$languageBox.SelectedIndex = @('ru','en').IndexOf($script:UiOptions.Language)
-$languageBox.Add_SelectionChangeCommitted({ Set-UiLanguage (@('ru','en')[$languageBox.SelectedIndex]) })
+Update-LanguagePicker
 Update-LocalizedControls $form -Initialize
 
 $form.Add_Shown({
@@ -5195,6 +5289,7 @@ $form.Add_Shown({
     Start-SoundGen
     Set-MenuSelected 0
     $script:UiReady = $true
+    Start-UpdateRequest
     if ($script:SoundsReady) { Play-Sound 'start' }
 })
 
@@ -5204,6 +5299,8 @@ try {
     throw
 }
 
+Stop-UpdateRequest
+$languageMenu.Dispose()
 $script:dupTimer.Dispose()
 $script:bgTimer.Dispose()
 $script:fxTimer.Dispose()

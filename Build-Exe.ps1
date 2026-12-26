@@ -1,6 +1,6 @@
 ﻿# Run in Windows PowerShell 5.1. A successful build has passed the UI/worker smoke test.
 [CmdletBinding()]
-param([string]$Out)
+param([string]$Out,[switch]$StageForGuest)
 if (-not $Out) { $Out = Join-Path $PSScriptRoot 'WinOptimizer.exe' }
 
 $ErrorActionPreference = 'Stop'
@@ -29,7 +29,7 @@ try {
     $compiler = Get-Command ps2exe\Invoke-PS2EXE -ErrorAction Stop
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'WinOptimizer.ps1'))
     # Only the tracked, literal includes are compiled into the executable.
-    foreach ($part in @('Core/TweakState.ps1','Core/Localization.ps1','Tests/UiScenarios.ps1')) {
+    foreach ($part in @('Core/TweakState.ps1','Core/Localization.ps1','Core/Updates.ps1','Tests/UiScenarios.ps1')) {
         $marker = ". (Join-Path " + '$PSScriptRoot' + " '$part')"
         if (-not $source.Contains($marker)) { throw "Missing include: $part" }
         $source = $source.Replace($marker, [IO.File]::ReadAllText((Join-Path $PSScriptRoot $part)))
@@ -54,6 +54,13 @@ try {
     & $compiler -inputFile $inputScript -outputFile $candidate -noConsole -STA -requireAdmin -supportOS -DPIAware -title WinOptimizer -product WinOptimizer -company Timortamm -version '1.1.0.0'
     if (-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or (Get-Item -LiteralPath $candidate).Length -lt 4096) { throw 'Compiler produced no usable executable.' }
     [IO.File]::Delete($inputScript)
+    if ($StageForGuest) {
+        # Never replace an existing build or report success before a guest test.
+        if ([IO.Path]::GetFileName($Out) -cne 'WinOptimizer.unverified.exe') { throw 'Specify a new WinOptimizer.unverified.exe path.' }
+        [IO.File]::Move($candidate,$Out)
+        Write-Warning "Unverified candidate for guest testing only: $Out"
+        return
+    }
     $process = Start-Process -FilePath $candidate -ArgumentList '-SmokeTest' -WorkingDirectory $stage -PassThru -WindowStyle Hidden
     try {
         if (-not $process.WaitForExit(420000)) { $process.Kill(); throw 'Standalone UI smoke test timed out.' }

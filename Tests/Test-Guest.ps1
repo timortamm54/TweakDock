@@ -1,6 +1,6 @@
 ﻿# Windows PowerShell 5.1. Run only on a fresh snapshot of the isolated VirtualBox guest.
 [CmdletBinding()]
-param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile)
+param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck)
 $ErrorActionPreference = 'Stop'
 if (-not $RunOnDisposableGuest -or $env:COMPUTERNAME -notin 'WOLAB10','WOLAB11' -or
     $env:USERNAME -ne 'LabTester' -or (Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*' -or
@@ -39,12 +39,30 @@ Report-Guest "$($osInfo.Caption) $($osInfo.Version) PowerShell $($PSVersionTable
 $exe = Join-Path $runFolder 'WinOptimizer.exe'
 Copy-Item -LiteralPath (Join-Path $project 'WinOptimizer.exe') -Destination $exe
 Report-Guest ("EXE SHA256 " + (Get-FileHash $exe).Hash)
-$check = Start-Process -FilePath $exe -WorkingDirectory $runFolder -ArgumentList '-SmokeTest' -PassThru
+$check = Start-Process -FilePath $exe -WorkingDirectory $runFolder -ArgumentList $(if ($ReleaseCheck) {'-UiTest'} else {'-SmokeTest'}) -PassThru
 try {
     if (-not $check.WaitForExit(480000)) { throw 'Standalone EXE timed out' }
     if ($check.ExitCode -ne 17) {
         $errorDir = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($errorDir) { Report-Guest ((Get-Content (Join-Path $errorDir.FullName 'log.txt') -Tail 4) -join ' ') }
+    }
+    if ($ReleaseCheck) {
+        $uiDir=Get-ChildItem $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $qa=@(Get-Content (Join-Path $uiDir.FullName 'log.txt') | Where-Object {$_ -match ' QA '})
+        foreach ($line in $qa) {Report-Guest $line}
+        Assert-Guest ($qa.Count -ge 14) 'UI evidence'
+        # Stress the replacement primitive only on disposable copies. No installer is shipped.
+        $copy=Join-Path $runFolder 'test-copy.bin'
+        $incoming=Join-Path $runFolder 'test-incoming.bin'
+        $backup=Join-Path $runFolder 'test-backup.bin'
+        $rejected=Join-Path $runFolder 'test-rejected.bin'
+        [IO.File]::WriteAllText($copy,'original')
+        Copy-Item $exe $incoming
+        $beforeHash=(Get-FileHash $copy).Hash
+        [IO.File]::Replace($incoming,$copy,$backup)
+        try { Assert-Guest ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'Temporary replacement' }
+        finally { [IO.File]::Replace($backup,$copy,$rejected) }
+        Assert-Guest ((Get-FileHash $copy).Hash -eq $beforeHash) 'Temporary rollback'
     }
     Assert-Guest ($check.ExitCode -eq 17) "Standalone EXE exit=$($check.ExitCode)"
 } finally { $check.Dispose() }
@@ -101,7 +119,7 @@ function Get-ResponsiveWindowOwner([IntPtr]$handle) {
 }
 function Wait-GuestWindow($name) {
     for ($i=0; $i -lt 720; $i++) {
-        $p=Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+        $p=Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $existingIds -and $_.SessionId -eq $session -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
         if ($p -and $p.Responding) { return $p }
         Start-Sleep -Milliseconds 500
     }
@@ -110,6 +128,9 @@ function Wait-GuestWindow($name) {
 $session=[Diagnostics.Process]::GetCurrentProcess().SessionId
 $explorerOwnerId=Get-ResponsiveWindowOwner ([WinOptimizer.GuestWindows]::GetShellWindow())
 $apps=@()
+$existingIds=@(Get-Process | ForEach-Object Id)
+$sessionShell=New-Object -ComObject Shell.Application
+$priorFolders=@($sessionShell.Windows() | ForEach-Object HWND)
 function Test-GuestHealth($stage) {
     $shell=Get-ResponsiveWindowOwner ([WinOptimizer.GuestWindows]::GetShellWindow())
     if ($shell -ne $explorerOwnerId -or (Get-Process -Id $shell).ProcessName -ne 'explorer') { throw "Explorer changed: $explorerOwnerId -> $shell" }
@@ -241,5 +262,12 @@ try {
 } finally {
     if ($script:BgRs) { $script:BgRs.Dispose() }
     if (Test-Path -LiteralPath $script:LogFile) {Report-Guest ('Last actions: ' + ((Get-Content $script:LogFile -Tail 4) -join ' '))}
-    foreach ($p in $apps) { $p.Dispose() }
+    foreach ($p in $apps) {
+        try {
+            if ($p.Id -notin $existingIds -and -not $p.HasExited) { [void]$p.CloseMainWindow() }
+        } finally { $p.Dispose() }
+    }
+    foreach ($folder in @($sessionShell.Windows())) {
+        if ($folder.HWND -notin $priorFolders -and $folder.Document.Folder.Self.Path -eq $env:windir) { $folder.Quit() }
+    }
 }
