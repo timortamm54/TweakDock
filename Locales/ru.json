@@ -428,7 +428,7 @@
   "ReviewSafeSettings": "Запустить безопасную оптимизацию",
   "AppearanceAndEffects": "Оформление и эффекты",
   "AnalyzeComputer": "Анализировать компьютер",
-  "InspectHardwareAndWorkloadThenReview": "Определяет железо, замеряет нагрузку (в том числе во время игры) и сама подбирает настройки, которые лучше подойдут именно вашему компьютеру. Ничего не меняется без вашего подтверждения.",
+  "InspectHardwareAndWorkloadThenReview": "Анализирует нагрузку и предлагает настройки. Применение только с вашего согласия.",
   "HardwareAnalysisAndRecommendations": "Умный анализ ПК и подбор настроек",
   "PleaseWaitWhileWinoptimizerChecksThe": "Подождите несколько секунд: идёт проверка текущих настроек.",
   "PcAnalysis": "Анализ ПК",

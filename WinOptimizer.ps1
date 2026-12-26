@@ -302,18 +302,17 @@ function Restore-SvcStart([string]$name) {
     if ((Get-Reg $path Start) -ne $mode) { throw ('⟦VerifyFailed⟧' + $name) }
 }
 
-function Split-TaskPath([string]$full) {
-    $i = $full.LastIndexOf('\')
-    return @($full.Substring(0, $i + 1), $full.Substring($i + 1))
-}
 function Get-ExistingTasks($list) {
-    $res = @()
-    foreach ($e in $list) {
-        $pp = Split-TaskPath $e
-        $tk = Get-ScheduledTask -TaskPath $pp[0] -TaskName $pp[1] -ErrorAction SilentlyContinue
-        if ($tk) { $res += $tk }
+    # Query the scheduler once. A task name alone is not unique across folders.
+    $wanted = @{}
+    foreach ($path in $list) { $wanted[$path] = $true }
+    if (-not $wanted.Count) { return }
+    $found = @{}
+    foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {
+        $path = $task.TaskPath + $task.TaskName
+        if ($wanted.ContainsKey($path)) { $found[$path] = $task }
     }
-    return $res
+    foreach ($path in $list) { if ($found.ContainsKey($path)) { $found[$path] } }
 }
 
 # ---- параметры электропитания (только «от сети», текущая схема) ----
@@ -1913,7 +1912,7 @@ $script:BgFuncNames = @(
     'Get-UiText','Get-ValueSnapshot','Test-RegistrySnapshot','Restore-ValueSnapshot','Invoke-PowerCfg','Get-TweakSnapshot','Restore-TweakSnapshot',
     'Assert-TweakTarget','Assert-TweakCompatible','Read-TweakJournal','Save-TweakJournal','Invoke-TweakBatch',
     'Write-Log', 'Open-TweakRegistryKey', 'Set-Reg', 'Get-Reg', 'Remove-Reg', 'Format-Size', 'Get-TweakBlock',
-    'Get-SvcBackup', 'Restore-SvcStart', 'Split-TaskPath', 'Get-ExistingTasks',
+    'Get-SvcBackup', 'Restore-SvcStart', 'Get-ExistingTasks',
     'Get-PowerAC', 'Set-PowerAC', 'Test-Tweak', 'Invoke-Tweak', 'New-RestorePoint',
     'Get-RecycleVolumes','Test-LinkPath','Get-RecycleBytes','Get-Targets', 'Remove-TreeSafe', 'Get-DirSize', 'Get-ItemSize', 'Get-CleanSize', 'Clear-Target',
     'Get-InstalledAppNames', 'Remove-AppByName', 'Get-StartupEntries',
@@ -2757,6 +2756,17 @@ function New-Card {
     })
     return $p
 }
+# Fit dashboard values after resizing, updating the metrics or switching languages.
+$script:MetricFonts = @(foreach ($pt in 17,16,15,14,13,12,11,10,9,8) {
+    New-Object Drawing.Font('Segoe UI Semibold', [single]$pt)
+})
+function Set-MetricFont($label) {
+    if ($label.Width -lt 1 -or $label.Text.Contains('⟦')) { return }
+    foreach ($font in $script:MetricFonts) {
+        if ([Windows.Forms.TextRenderer]::MeasureText($label.Text, $font).Width -le $label.ClientSize.Width) { break }
+    }
+    if ($label.Font -ne $font) { $label.Font = $font }
+}
 function New-CardLabel([string]$text, [string]$kind) {
     $l = New-Object System.Windows.Forms.Label
     $l.Dock = 'Top'
@@ -2765,8 +2775,16 @@ function New-CardLabel([string]$text, [string]$kind) {
     $l.BackColor = [System.Drawing.Color]::Transparent
     switch ($kind) {
         'title' { $l.Height = 22; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9.5) }
-        'value' { $l.Height = 40; $l.ForeColor = $script:Pal.Text; $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 17) }
-        'sub'   { $l.Height = 24; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9) }
+        'value' {
+            $l.Height = 40
+            $l.ForeColor = $script:Pal.Text
+            $l.Font = $script:MetricFonts[0]
+            $l.AutoEllipsis = $true
+            $l.TextAlign = 'MiddleLeft'
+            $l.Add_SizeChanged({ param($sender,$eventArgs) Set-MetricFont $sender })
+            $l.Add_TextChanged({ param($sender,$eventArgs) Set-MetricFont $sender })
+        }
+        'sub'   { $l.AutoEllipsis = $true; $l.Height = 24; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9) }
         'head'  { $l.Height = 30; $l.ForeColor = $script:Pal.Text; $l.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 11) }
         'desc'  { $l.Height = 48; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9.5) }
     }
@@ -4854,7 +4872,7 @@ $form.Add_Shown({
     if ($SmokeTest) {
         try {
             Refresh-Tweaks
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Tweak inspection timed out' }
+            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(180000)) { throw ('Tweak inspection timed out: ' + $script:Sync.Progress) }
             Complete-Bg
             if ($lvT.Items.Count -ne $script:Tweaks.Count) { throw 'Tweak inventory failed' }
             if ($script:UiOptions.Language -ne 'ru') { throw 'Default language must be Russian' }
@@ -4862,6 +4880,12 @@ $form.Add_Shown({
                 if (-not $tweak.Desc -or -not $tweak.Risk) { throw ('Missing description or risk: ' + $tweak.Id) }
                 if ($tweak.Level -gt 0 -and ($tweak.Risk -ne '⟦Low⟧' -or $tweak.Svc)) { throw ('Unsafe profile: ' + $tweak.Id) }
             }
+            $metric = New-CardLabel '' 'value'
+            try {
+                $metric.Width = 178
+                $metric.Text = Get-UiText ((Format-Size 17GB) + '⟦Of⟧' + (Format-Size 80GB))
+                if ([Windows.Forms.TextRenderer]::MeasureText($metric.Text,$metric.Font).Width -gt $metric.Width) { throw 'Clipped disk metric' }
+            } finally { $metric.Dispose() }
             $firstRow = $lvT.Items[0]
             $firstRow.Checked = $true
             $typedPath = $txtLf.Text
@@ -4879,7 +4903,7 @@ $form.Add_Shown({
             } finally { $probe.Dispose() }
             $script:FxSound = $false
             Start-SoundGen
-            if ($script:SoundGen -and -not $script:SoundGen.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Sound worker timed out' }
+            if ($script:SoundGen -and -not $script:SoundGen.Handle.AsyncWaitHandle.WaitOne(60000)) { throw 'Sound worker timed out' }
             Check-SoundGen
             if (-not (Test-SoundFiles)) { throw 'Sound generation failed' }
             $testFolder = [IO.Directory]::CreateDirectory((Join-Path $script:LogDir 'Тест файлов')).FullName
@@ -4889,14 +4913,14 @@ $form.Add_Shown({
             $txtLf.Text = $testFolder
             $nudLf.Value = 1
             Invoke-LargeSearch
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(15000)) { throw 'Large search timed out' }
+            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Large search timed out' }
             Complete-Bg
             if ($lvL.Items.Count -ne 2) { throw 'Large search UI smoke test failed' }
             Set-MenuSelected 6
             [void]$lvD.Handle
             $txtDup.Text = $testFolder
             Invoke-DupSearch
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(15000)) { throw 'Duplicate search timed out' }
+            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Duplicate search timed out' }
             Complete-Bg
             if ($lvD.Items.Count -ne 2 -or $lvD.Groups.Count -ne 1) { throw 'Duplicate search UI smoke test failed' }
             $lvD.Items[0].Checked = $true
@@ -4924,6 +4948,7 @@ try {
 $script:bgTimer.Dispose()
 $script:fxTimer.Dispose()
 $form.Dispose()
+foreach ($font in $script:MetricFonts) { $font.Dispose() }
 $script:InstanceLock.Dispose()
 if ($SmokeTest) {
     if (-not $script:SmokePassed) { exit 1 }

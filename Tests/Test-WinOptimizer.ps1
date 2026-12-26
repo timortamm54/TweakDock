@@ -15,11 +15,16 @@ function Assert-Throws($action,[string]$message) {
     Assert $caught $message
 }
 foreach ($file in (Get-ChildItem -LiteralPath $project -Filter '*.ps1' -Recurse)) {
+    # Windows PowerShell 5.1 otherwise decodes UTF-8 literals with the system code page.
+    if ([BitConverter]::ToString([IO.File]::ReadAllBytes($file.FullName),0,3) -ne 'EF-BB-BF') {
+        throw "Missing UTF-8 BOM: $($file.Name)"
+    }
     $tokens=$null; $errors=$null
     $ast=[Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
     if ($file.FullName -eq $main) { $mainAst=$ast }
 }
+Write-Host 'PASS: UTF-8 BOM in Windows PowerShell scripts'
 Write-Host 'PASS: Windows PowerShell 5.1 parser'
 . (Join-Path $project 'Core/Localization.ps1')
 . (Join-Path $project 'Core/TweakState.ps1')
@@ -174,6 +179,18 @@ public static extern bool CreateHardLinkW(string path, string existingFile, IntP
         $restore=@{T=@{Id='diagtrack';Svc='DiagTrack'};Enable=$false}
         Assert-Throws { Invoke-TweakBatch @($pair[0],$restore) $null $false } 'Unknown legacy service startup type blocks the batch'
         Assert (-not (Get-ValueSnapshot $key Single).Exists) 'Service preflight ran before the first write'
+    }
+    & {
+        $script:Reads=0
+        function Get-ScheduledTask {
+            $script:Reads++
+            @{TaskPath='\Other\';TaskName='One';State='Ready'}
+            @{TaskPath='\Fixture\';TaskName='Two';State='Disabled'}
+            @{TaskPath='\Fixture\';TaskName='One';State='Ready'}
+        }
+        $tasks=@(Get-ExistingTasks @('\Fixture\One','\Fixture\Absent','\Fixture\Two'))
+        Assert ($script:Reads -eq 1 -and $tasks.Count -eq 2) 'Read scheduled task inventory once'
+        Assert ($tasks[0].TaskPath -eq '\Fixture\' -and $tasks[0].TaskName -eq 'One' -and $tasks[1].TaskName -eq 'Two') 'Match tasks by full path in catalog order'
     }
     & {
         $script:TestTask='Ready'

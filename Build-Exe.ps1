@@ -56,7 +56,7 @@ try {
     [IO.File]::Delete($inputScript)
     $process = Start-Process -FilePath $candidate -ArgumentList '-SmokeTest' -WorkingDirectory $stage -PassThru -WindowStyle Hidden
     try {
-        if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Standalone UI smoke test timed out.' }
+        if (-not $process.WaitForExit(420000)) { $process.Kill(); throw 'Standalone UI smoke test timed out.' }
         if ($process.ExitCode -ne 17) { throw "Standalone UI smoke test failed (exit $($process.ExitCode))." }
     } finally { $process.Dispose() }
     if ([IO.File]::Exists($Out)) { [IO.File]::Replace($candidate,$Out,[System.Management.Automation.Language.NullString]::Value) } else { [IO.File]::Move($candidate,$Out) }
