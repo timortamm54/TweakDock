@@ -20,13 +20,19 @@ function Get-ValueSnapshot($path, $name) {
     return $entry
 }
 
+function Test-RegistrySnapshot($expected, $actual) {
+    if ($expected.Exists -ne $actual.Exists -or $expected.Kind -ne $actual.Kind) { return $false }
+    return (ConvertTo-Json $expected.Value -Compress) -ceq (ConvertTo-Json $actual.Value -Compress)
+}
+
 function Restore-ValueSnapshot($entry) {
+    $current = Get-ValueSnapshot $entry.Path $entry.Name
     if ($entry.Exists) {
+        # A policy may have rejected the initial write. Do not retry an unnecessary write on undo.
+        if (Test-RegistrySnapshot $entry $current) { return }
         Set-Reg $entry.Path $entry.Name $entry.Value $entry.Kind
     } elseif (Test-Path -LiteralPath $entry.Path) {
-        $key = Get-Item -LiteralPath $entry.Path -ErrorAction Stop
-        try { $present = $key.GetValueNames() -contains $entry.Name } finally { $key.Close() }
-        if ($present) { Remove-Reg $entry.Path $entry.Name }
+        if ($current.Exists) { Remove-Reg $entry.Path $entry.Name }
         foreach ($p in $entry.Missing) {
             if (-not (Test-Path -LiteralPath $p)) { continue }
             $key = Get-Item -LiteralPath $p -ErrorAction Stop
@@ -35,8 +41,7 @@ function Restore-ValueSnapshot($entry) {
         }
     }
     $read = Get-ValueSnapshot $entry.Path $entry.Name
-    if ($entry.Exists -ne $read.Exists -or $entry.Kind -ne $read.Kind -or
-        (ConvertTo-Json $entry.Value -Compress) -cne (ConvertTo-Json $read.Value -Compress)) {
+    if (-not (Test-RegistrySnapshot $entry $read)) {
         throw "⟦VerifyFailed⟧$($entry.Path) [$($entry.Name)]"
     }
 }
@@ -107,7 +112,12 @@ function Restore-TweakSnapshot($t, $state) {
     $ErrorActionPreference = 'Stop'
     if ($state.Id -ne $t.Id) { throw '⟦JournalMismatch⟧' }
     if ($t.Items) {
-        for ($i = $state.Values.Count - 1; $i -ge 0; $i--) { Restore-ValueSnapshot $state.Values[$i] }
+        $failures = @()
+        for ($i = $state.Values.Count - 1; $i -ge 0; $i--) {
+            try { Restore-ValueSnapshot $state.Values[$i] }
+            catch { $failures += $_.Exception.Message }
+        }
+        if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
     } elseif ($t.Svc) {
         $types = @{ 2 = 'Automatic'; 3 = 'Manual'; 4 = 'Disabled' }
         Set-Service $t.Svc -StartupType $types[[int]$state.Start]
@@ -116,12 +126,18 @@ function Restore-TweakSnapshot($t, $state) {
         $actual = Get-TweakSnapshot $t
         if ($actual.Start -ne $state.Start -or $actual.Running -ne $state.Running) { throw "⟦VerifyFailed⟧$($t.Svc)" }
     } elseif ($t.Tasks) {
+        $failures = @()
         foreach ($task in $state.Tasks) {
-            if ($task.Enabled) { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
-            else { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
-            $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name
-            if (-not $read -or ($read.State -ne 'Disabled') -ne $task.Enabled) { throw "⟦VerifyFailed⟧$($task.Name)" }
+            try {
+                $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop
+                if ($read -and ($read.State -ne 'Disabled') -eq $task.Enabled) { continue }
+                if ($task.Enabled) { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
+                else { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
+                $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop
+                if (-not $read -or ($read.State -ne 'Disabled') -ne $task.Enabled) { throw "⟦VerifyFailed⟧$($task.Name)" }
+            } catch { $failures += $_.Exception.Message }
         }
+        if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
     } else {
         switch ($t.Id) {
             'power' { [void](Invoke-PowerCfg @('/setactive',$state.Scheme)) }

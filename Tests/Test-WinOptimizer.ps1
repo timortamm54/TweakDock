@@ -116,6 +116,19 @@ public static extern bool CreateHardLinkW(string path, string existingFile, IntP
     }
     function Save-TweakJournal($journal) { $script:JournalText=[Management.Automation.PSSerializer]::Serialize($journal,16) }
     Set-Reg $key 'Original' '%TEMP%' ExpandString
+    $shellKey=$key+'\Shell\InprocServer32'
+    $shellItem=@{Id='ctxmenu';Name='test';Items=,(R1 $shellKey '' '' $null 'String')}
+    Set-Reg $shellKey 'Other' 'keep' String
+    Set-Reg $shellKey '(default)' 'literal' String
+    Invoke-TweakBatch @(@{T=$shellItem;Enable=$true}) $null $false
+    Assert ((Get-ValueSnapshot $shellKey '').Exists) 'Empty unnamed shell value applied'
+    Invoke-TweakBatch $null @($shellItem) $true
+    Assert (-not (Get-ValueSnapshot $shellKey '').Exists -and (Get-ValueSnapshot $shellKey Other).Value -ceq 'keep') 'Undo removes only the unnamed shell value'
+    Assert ((Get-ValueSnapshot $shellKey '(default)').Value -ceq 'literal') 'Literal (default) remains distinct from unnamed value'
+    Set-Reg $shellKey '' 'previous' String
+    Invoke-TweakBatch @(@{T=$shellItem;Enable=$true}) $null $false
+    Invoke-TweakBatch $null @($shellItem) $true
+    Assert ((Get-ValueSnapshot $shellKey '').Value -ceq 'previous') 'Undo preserves existing shell registration'
     $single=@{Id='single'; Name='single'; Items=,(R1 $key 'Single' 1 0)}
     Invoke-TweakBatch @(@{T=$single;Enable=$true}) $null $false
     Invoke-TweakBatch @(@{T=$single;Enable=$false}) $null $false
@@ -130,6 +143,19 @@ public static extern bool CreateHardLinkW(string path, string existingFile, IntP
     $original=Get-ValueSnapshot $key Original
     Assert ($original.Kind -eq 'ExpandString' -and $original.Value -ceq '%TEMP%') 'Undo restores raw expandable value and type'
     Assert (-not (Test-Path -LiteralPath ($key+'\Child'))) 'Undo restores missing key and value'
+    Set-Reg $key 'Managed' 91
+    & {
+        $script:RealSet = ${function:Set-Reg}
+        $script:DeniedWrites = 0
+        function Set-Reg($Path,$Name,$Value,$Type) {
+            if ($Name -eq 'Managed') { $script:DeniedWrites++; throw 'simulated access denied' }
+            & $script:RealSet $Path $Name $Value $Type
+        }
+        $managed=@{Id='mixed';Name='mixed';Items=@((R1 $key 'BeforeManaged' 1 0),(R1 $key 'Managed' 1 0))}
+        Assert-Throws { Invoke-TweakBatch @(@{T=$managed;Enable=$true}) $null $false } 'Managed parameter rejects write'
+        Assert (-not (Get-ValueSnapshot $key BeforeManaged).Exists) 'Access denial does not leave earlier values changed'
+        Assert ($script:DeniedWrites -eq 1 -and -not (Read-TweakJournal).Pending) 'Rollback does not rewrite an unchanged managed value'
+    }
     $invalid=@{Id='invalid'; Name='invalid'; Items=@((R1 $key 'Partial' 1 0),(R1 $key 'Broken' 'not a number' 0))}
     Assert-Throws { Invoke-TweakBatch @(@{T=$invalid;Enable=$true},@{T=$item;Enable=$true}) $null $false } 'A failing operation stops the batch'
     Assert (-not (Get-ValueSnapshot $key Partial).Exists -and (Get-ValueSnapshot $key Original).Kind -eq 'ExpandString') 'Failed partial write rolled back, following operation skipped'

@@ -190,28 +190,27 @@ function Ask-Yes([string]$text) {
     return $r
 }
 # ---------- 2. Реестр ----------
+function Open-TweakRegistryKey([string]$Path, [switch]$Create) {
+    if ($Path -notmatch '^HK(CU|LM):\\(.+)$') { throw '⟦UnsupportedRegistry⟧' }
+    $subkey = $Matches[2]
+    $hive = if ($Matches[1] -eq 'CU') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
+    if ($Create) { return $hive.CreateSubKey($subkey) }
+    return $hive.OpenSubKey($subkey, $true)
+}
 function Set-Reg($Path, $Name, $Value, $Type = 'DWord') {
-    $ErrorActionPreference = 'Stop'
-    if ($Path -notmatch '^HK(CU|LM):\\') { throw '⟦UnsupportedRegistry⟧' }
-    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force | Out-Null }
-    $key = Get-Item -LiteralPath $Path
-    try {
-        $writable = [Microsoft.Win32.Registry]::CurrentUser
-        $subpath = $key.Name -replace '^[^\\]+\\', ''
-        if ($key.Name.StartsWith('HKEY_LOCAL_MACHINE\')) { $writable = [Microsoft.Win32.Registry]::LocalMachine }
-        $target = $writable.OpenSubKey($subpath, $true)
-        try { $target.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]$Type) } finally { if ($target) { $target.Close() } }
-    } finally { $key.Close() }
+    $target = Open-TweakRegistryKey $Path -Create
+    try { $target.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]$Type) }
+    finally { if ($target) { $target.Dispose() } }
 }
 function Get-Reg($Path, $Name) {
     try { return (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop).$Name } catch { return $null }
 }
-function Remove-Reg($Path, $Name) {
-    $entry = Get-ValueSnapshot $Path $Name
-    if ($entry.Exists) {
-        $property = if ($Name) { $Name } else { '(default)' }
-        Remove-ItemProperty -LiteralPath $Path -Name $property -ErrorAction Stop
-    }
+function Remove-Reg($Path, [string]$Name) {
+    # The unnamed value is an empty string in the registry API. "(default)" may itself be a real value.
+    $target = Open-TweakRegistryKey $Path
+    if ($null -eq $target) { return }
+    try { $target.DeleteValue($Name, $false) }
+    finally { $target.Dispose() }
 }
 
 function Format-Size([double]$b) {
@@ -380,6 +379,7 @@ function Invoke-Tweak($t, [bool]$enable, $before) {
         }
     } elseif ($t.Tasks) {
         foreach ($task in $before.Tasks) {
+            if ($task.Enabled -ne $enable) { continue }
             if ($enable) { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop | Out-Null }
             else { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop | Out-Null }
         }
@@ -1910,9 +1910,9 @@ $script:Bg = $null
 $script:BgQueue = New-Object System.Collections.Queue
 $script:BgPrelude = $null
 $script:BgFuncNames = @(
-    'Get-UiText','Get-ValueSnapshot','Restore-ValueSnapshot','Invoke-PowerCfg','Get-TweakSnapshot','Restore-TweakSnapshot',
+    'Get-UiText','Get-ValueSnapshot','Test-RegistrySnapshot','Restore-ValueSnapshot','Invoke-PowerCfg','Get-TweakSnapshot','Restore-TweakSnapshot',
     'Assert-TweakTarget','Assert-TweakCompatible','Read-TweakJournal','Save-TweakJournal','Invoke-TweakBatch',
-    'Write-Log', 'Set-Reg', 'Get-Reg', 'Remove-Reg', 'Format-Size', 'Get-TweakBlock',
+    'Write-Log', 'Open-TweakRegistryKey', 'Set-Reg', 'Get-Reg', 'Remove-Reg', 'Format-Size', 'Get-TweakBlock',
     'Get-SvcBackup', 'Restore-SvcStart', 'Split-TaskPath', 'Get-ExistingTasks',
     'Get-PowerAC', 'Set-PowerAC', 'Test-Tweak', 'Invoke-Tweak', 'New-RestorePoint',
     'Get-RecycleVolumes','Test-LinkPath','Get-RecycleBytes','Get-Targets', 'Remove-TreeSafe', 'Get-DirSize', 'Get-ItemSize', 'Get-CleanSize', 'Clear-Target',
