@@ -61,6 +61,10 @@ try {
     } finally { $process.Dispose() }
     if ([IO.File]::Exists($Out)) { [IO.File]::Replace($candidate,$Out,[System.Management.Automation.Language.NullString]::Value) } else { [IO.File]::Move($candidate,$Out) }
     Write-Host "Verified: $Out ($((Get-Item -LiteralPath $Out).Length) bytes)"
+} catch {
+    Write-Host ("Build failed: " + $_.Exception.Message + [Environment]::NewLine + $_.ScriptStackTrace)
+    Write-Host 'Check %TEMP%\WinOptimizer-test-*\log.txt and %TEMP%\WinOptimizer-startup.log for startup errors.'
+    throw
 } finally {
     # Delete only the two known build artifacts in this invocation's unique directory.
     foreach ($file in @($inputScript,$candidate)) { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
