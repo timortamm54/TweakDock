@@ -1,59 +1,47 @@
 # WinOptimizer 1.1
 
-**Timortamm · Windows PowerShell 5.1 · Windows Forms · [MIT](LICENSE)**
+**[Скачать с GitHub Releases · Download from GitHub Releases](https://github.com/timortamm54/WinOptimizer/releases)** · [English](#english) · [MIT](LICENSE)
 
-WinOptimizer помогает проверить состояние ПК, настроить Windows, управлять автозагрузкой, найти крупные файлы и дубликаты, очистить кэши и обслуживать систему. Целевые платформы — Windows 10 и 11. Ветка `feature/winoptimizer-1.1` проходит проверку. Результаты и ограничения приведены в [отчёте](TESTING.md).
+WinOptimizer помогает найти, чем занят диск, проверить состояние Windows 10 и 11 и выбрать системные настройки. Перед применением вы видите описание и риск каждого изменения.
+
+![Главная страница WinOptimizer с демонстрационными показателями и переключателем языка](docs/images/preview-ru.png)
 
 ## Запуск
 
-Для проверки готового EXE распакуйте архив в отдельную папку, сверьте SHA-256 с [отчётом](TESTING.md) и откройте **WinOptimizer.exe**. Для запуска из исходников выполните следующие шаги.
+1. Откройте [Releases](https://github.com/timortamm54/WinOptimizer/releases). Выберите ZIP с программой для нужной версии. Пометка **Pre-release** означает тестовую версию.
+2. Распакуйте ZIP в отдельную папку, запустите **WinOptimizer.exe** и подтвердите запрос Windows. При вводе данных другого администратора программа работает с его профилем.
+3. Начните с диагностики. Перед изменениями проверьте список, создайте точку восстановления и сохраните важные данные.
 
-1. Распакуйте исходники целиком. Рядом с `WinOptimizer.ps1` должны остаться каталоги `Core` и `Locales`.
-2. Дважды щёлкните **Run_Optimizer.bat** и подтвердите запрос UAC. Для запуска из папки проекта можно использовать Windows PowerShell.
+Для запуска из исходников распакуйте весь архив и откройте **Run_Optimizer.bat**. Требуется Windows PowerShell 5.1. Язык меняется на главной странице в строке «Эффекты» и сохраняется между запусками.
 
-```powershell
-powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\WinOptimizer.ps1"
-```
+![Меню с выбранным русским языком](docs/images/languages-ru-1.png)
 
-Собранный **WinOptimizer.exe** запускается двойным щелчком отдельно от исходников. [Инструкция по сборке](BUILD.md) описывает проверку автономного запуска. Используйте доверенную копию проекта. Приложение запрашивает административные права. Если в UAC указать другую учётную запись, её профиль станет текущим для операций HKCU.
+## Возможности и ограничения
 
-## Язык и внешний вид
+- Диагностика, анализ ПК, профили настроек и управление автозагрузкой. В разделе оптимизации можно отменить последний набор твиков.
+- Поиск показывает до 500 крупных файлов и до 400 групп дубликатов. Содержимое проверяется с помощью SHA‑256 и побайтового сравнения. Отмена вывода очищает список. При перемещении в Корзину оставьте хотя бы одну копию.
+- Поддерживаются локальные пути с буквой диска. Системные файлы и ссылки пропускаются. Для перемещения в Корзину нужен фиксированный диск.
+- Отмена твиков не восстанавливает очищенные кэши, Корзину, автозагрузку и удалённые приложения. Удаление приложений затрагивает все учётные записи и новые профили.
+- При запуске программа проверяет GitHub Releases. Стабильная версия предлагает только более новые стабильные выпуски. «Отложить» скрывает уведомление до следующего запуска. «Скачать» сохраняет подходящий ZIP во временной папке после проверки SHA‑256. Подпись издателя не проверяется, установка выполняется вручную.
+- Настройки, звуки и журнал хранятся в `%ProgramData%\WinOptimizer`. В журнал могут попасть пути к файлам. Проверьте его перед отправкой.
 
-В узком окне карточки главной страницы выстраиваются в один столбец. Прокрутите страницу вниз, чтобы перейти к оформлению и выбору языка. В окне подтверждения длинный текст можно прокручивать отдельно от кнопок.
+[Подробная инструкция](USAGE.md) · [Сборка](BUILD.md) · [Изменения](CHANGELOG.md) · [Проверки](TESTING.md)
 
-На главной странице в строке «Эффекты» выберите **Русский** или **English**. По умолчанию выбран русский. Язык меняется в открытом окне. Отметки, пути и результаты поиска сохраняются. Здесь же можно отключить анимации и звуки, выше — выбрать тему.
+## English
 
-**English** • Open `Run_Optimizer.bat` with the complete source tree or double-click the standalone `WinOptimizer.exe`. Choose **English** in the effects row on the home page. Review the selected changes and create a restore point before applying them. **Undo last batch** covers system tweaks only. Removing apps affects all users and new profiles. Clearing caches or emptying the Recycle Bin cannot be undone here.
+**[Download WinOptimizer](https://github.com/timortamm54/WinOptimizer/releases)** for Windows 10 and 11. Inspect disk usage, review system settings and choose which changes to apply.
 
-## Как вносить изменения
+![WinOptimizer dashboard with sample data](docs/images/preview-en.png)
 
-- Начните с диагностики и анализа ПК. Профили отмечают параметры для просмотра. Ранее сделанные ручные отметки остаются в списке. Перед применением проверьте итоговый перечень. Быстрая оптимизация с главной включает только новые пункты безопасного профиля.
-- Перед применением программа пытается создать и проверить точку восстановления. Если Windows её не подтвердила, безопаснее отменить операцию. Для настроек предусмотрено отдельное подтверждение продолжения без точки.
-- Применяйте по несколько настроек за раз. При ошибке программа пытается вернуть изменяемый пункт в исходное состояние и останавливает пакет. Предыдущие успешные шаги видны в журнале. Остановка фоновой операции может занять время до завершения системного вызова.
-- Чтобы вернуть состояние до последнего пакета, откройте **Оптимизация системы → Отменить набор** под той же учётной записью. Если восстановление прервалось, повторите отмену. Новый пакет заменяет историю последней операции. Снятие отметки у настройки, изменённой через 1.1, использует сохранённое исходное состояние.
-- Для старых изменений исходные значения могут быть неизвестны. Программа предупреждает об использовании стандартных значений. Для службы без достоверной записи тип запуска не подбирается.
-- После настройки оболочки может потребоваться выход из системы. Программа не перезапускает Проводник после применения профиля. Перед ручным перезапуском в обслуживании закройте окна папок и дождитесь завершения копирования.
+1. Choose the application ZIP on the release page. **Pre-release** builds are for testing.
+2. Extract it to a new folder, open **WinOptimizer.exe** and approve the Windows prompt. Using another administrator’s credentials selects that user’s profile.
+3. On the home page, scroll to the effects row and select **English**. Your choice is saved. Review the selected changes, back up important data and create a restore point before applying them.
 
-## Поиск и очистка
+![Language menu with English selected](docs/images/languages-en-1.5.png)
 
-**Крупные файлы** учитывают заданный порог включительно. В списке отображается до 500 самых крупных совпадений, доступны сортировка по размеру и дате и переход к файлу. **Дубликаты** показывают до 400 групп с наибольшим объёмом лишних копий. Для проверки используются размер, SHA-256 первых 64 КиБ, SHA-256 всего содержимого и побайтовое сравнение. Для небольших файлов первый хеш уже охватывает весь файл.
+To run from source, keep the full archive contents together and open **Run_Optimizer.bat**. Windows PowerShell 5.1 is required.
 
-После проверки список дубликатов заполняется порциями. Внизу окна виден счётчик наборов. «Отмена» во время вывода убирает незавершённый список. Файлы остаются на диске. [Как проверяли скорость и интерфейс](Tests/UI-REPORT.md).
-
-Укажите локальный путь с буквой диска. Защищённые каталоги, точки повторной обработки и системные файлы пропускаются. Файлы с несколькими жёсткими ссылками исключаются из хеширования и перемещения. Поиск по UNC не поддерживается. Проверьте пути и суммарный размер перед подтверждением. В каждой группе оставьте хотя бы одну копию. Перемещение доступно для фиксированных дисков через Корзину Windows. Если оболочка не может выполнить операцию, проверьте журнал и повторите поиск.
-
-**Очистка** удаляет содержимое отмеченных кэшей и временных папок без возможности отмены в программе. Закройте работающие приложения. Очистка Корзины затрагивает доступные диски и требует отдельного подтверждения. Удаление приложений затрагивает всех пользователей и подготовленные пакеты для новых профилей, требует проверенной точки восстановления и может потребовать переустановки из Microsoft Store. Автозагрузка, очистка, приложения и команды обслуживания, включая сброс сети, не входят в отмену пакета твиков.
-
-## Файлы и журнал
-
-| Расположение | Назначение |
-|---|---|
-| `%ProgramData%\WinOptimizer\settings.txt` | Язык, тема, звуки, анимации |
-| `%ProgramData%\WinOptimizer\log.txt` | Журнал на языке, выбранном при записи. Может содержать локальные пути |
-| `%ProgramData%\WinOptimizer\sounds-v2` | Синтезированные WAV |
-| `HKLM\SOFTWARE\WinOptimizer\Transactions\<SID>` | Исходные параметры и состояние последнего пакета |
-| `%TEMP%\WinOptimizer-startup.log` | Ошибки до инициализации основного журнала |
-
-Идентификаторы настроек не зависят от языка. Ресурсы находятся в `Locales/ru.json` и `Locales/en.json`. Собственные окна Windows и сообщения системных средств могут отображаться на языке ОС.
-
-[Аудит](AUDIT.md) · [Что изменилось](CHANGELOG.md) · [Сборка](BUILD.md) · [Проверки](TESTING.md) · [Репозиторий](https://github.com/timortamm54/WinOptimizer)
+- Review diagnostics, optimization profiles and startup entries. **Undo last batch** restores the last set of system tweaks. It does not undo startup edits, cleanup or app removal. Removing apps affects all users and new profiles.
+- Search local drives for up to 500 large files and 400 groups of duplicates. Files are checked using SHA‑256 and byte comparisons. System files and links are skipped. Keep one copy per group. Recycling requires a fixed drive.
+- At launch, WinOptimizer checks GitHub Releases in the background. Stable builds skip previews. **Later** dismisses the notice until the next launch. **Download** saves a compatible ZIP to the temporary folder after a checksum check. Installation is manual because the publisher’s signature is not verified.
+- Settings, sounds and logs are stored in `%ProgramData%\WinOptimizer`. Logs may include local paths. Review them before sharing.
