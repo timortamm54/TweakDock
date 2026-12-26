@@ -31,6 +31,12 @@ function Update-Caption($element,[string]$property = 'Text') {
 function Update-LocalizedControls($control,[switch]$Initialize) {
     if ($control -is [Windows.Forms.ListView]) {
         foreach ($column in $control.Columns) { Update-Caption $column }
+        if ($control -eq $script:lvD) {
+            if ($script:ChangingLanguage -and $control.Groups.Count) {
+                Update-DuplicateCaptions $control
+            }
+            return
+        }
         foreach ($group in $control.Groups) { Update-Caption $group Header }
         foreach ($row in $control.Items) { foreach ($cell in $row.SubItems) { Update-Caption $cell } }
     } elseif ($control -is [Windows.Forms.Label] -or $control -is [Windows.Forms.Button] -or
@@ -42,9 +48,11 @@ function Update-LocalizedControls($control,[switch]$Initialize) {
 }
 function Set-UiLanguage([ValidateSet('ru','en')][string]$name) {
     $script:UiOptions.Language = $name
-    Update-LocalizedControls $form
+    $script:ChangingLanguage = $true
+    try { Update-LocalizedControls $form } finally { $script:ChangingLanguage = $false }
     if ($script:LogHistory.Count) { $script:txtLog.Text = Get-UiText (($script:LogHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
     if ($script:MaintenanceHistory.Count) { $script:txtMaintOut.Text = Get-UiText (($script:MaintenanceHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
+    Update-HomeLayout
     $menu.Invalidate()
     Set-Setting 'language' $name
 }

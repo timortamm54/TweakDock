@@ -1,4 +1,10 @@
 ﻿{
+  "DisplayGroups": "Вывод групп: ",
+  "DialogQuestion": "Подтвердите действие",
+  "DialogWarning": "Предупреждение",
+  "DialogError": "Ошибка",
+  "DialogInformation": "Информация",
+  "DialogClose": "Закрыть",
   "AdministratorPrivilegesAreRequired": "Для работы нужны права администратора.",
   "Winoptimizer": "Оптимизатор Windows",
   "WinoptimizerIsAlreadyRunning": "WinOptimizer уже запущен. / WinOptimizer is already running.",

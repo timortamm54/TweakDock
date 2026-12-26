@@ -22,7 +22,8 @@
 #  Очистка мусора, твики системы, удаление лишних приложений,
 #  автозагрузка, обслуживание. Перед изменением сохраняется исходное состояние.
 # ==========================================================================
-param([switch]$SmokeTest)
+param([switch]$SmokeTest,[switch]$UiTest)
+if ($UiTest) { $SmokeTest = $true }
 $ErrorActionPreference = 'Stop'
 trap {
     $message = $_.ToString() + [Environment]::NewLine + $_.ScriptStackTrace
@@ -150,42 +151,81 @@ function Write-Log([string]$msg) {
 function Show-Msg([string]$text, [string]$icon = 'Information') {
     if ($SmokeTest) { throw (Get-UiText $text) }
     if ($icon -eq 'Warning' -or $icon -eq 'Error') { Play-Sound 'error' }
-    [System.Windows.Forms.MessageBox]::Show((Get-UiText $text), (Get-UiText '⟦Winoptimizer⟧'), 'OK', $icon) | Out-Null
+    [void](Show-OptimizerDialog $text $icon)
 }
-function Ask-Yes([string]$text) {
-    $dialog = New-Object Windows.Forms.Form
+function New-OptimizerDialog([string]$text, [string]$kind) {
+    $dialog = [Windows.Forms.Form]::new()
     $dialog.Text = Get-UiText '⟦Winoptimizer⟧'
     $dialog.StartPosition = 'CenterParent'
-    $dialog.ClientSize = New-Object Drawing.Size(540, 250)
+    $dialog.ShowInTaskbar = $false
     $dialog.MinimizeBox = $false
     $dialog.MaximizeBox = $false
     $dialog.BackColor = $script:Pal.Card
     $dialog.Font = $form.Font
-    $body = New-Object Windows.Forms.TextBox
+    $scaleFactor = $script:Scale
+    $pad = [int](22*$scaleFactor)
+    $dialog.Padding = [Windows.Forms.Padding]::new($pad)
+    $limit = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $width = [Math]::Min([int](570*$scaleFactor),$limit.Width-40)
+    $title = [Windows.Forms.Label]::new()
+    $title.Text = Get-UiText ('⟦Dialog' + $kind + '⟧')
+    $title.Font = [Drawing.Font]::new('Segoe UI Semibold',15)
+    $title.ForeColor = switch ($kind) {
+        'Error' { $script:Pal.Bad }
+        'Warning' { $script:Pal.Warn }
+        default { $script:Pal.Text }
+    }
+    $title.Dock = 'Top'
+    $title.Height = $title.Font.Height + [int](16*$scaleFactor)
+    $body = [Windows.Forms.TextBox]::new()
     $body.Multiline = $true
     $body.ReadOnly = $true
+    $body.WordWrap = $true
+    $body.TabStop = $false
     $body.ScrollBars = 'Vertical'
     $body.Dock = 'Fill'
     $body.BorderStyle = 'None'
     $body.BackColor = $dialog.BackColor
     $body.ForeColor = $script:Pal.Text
+    $body.Font = $dialog.Font
     $body.Text = (Get-UiText $text) -replace '(?<!\r)\n', [Environment]::NewLine
-    $buttons = New-Object Windows.Forms.FlowLayoutPanel
+    $buttons = [Windows.Forms.FlowLayoutPanel]::new()
     $buttons.Dock = 'Bottom'
-    $buttons.Height = 45
+    $buttons.Height = [int](56*$scaleFactor)
     $buttons.FlowDirection = 'RightToLeft'
-    foreach ($choice in @(@('Decline','No'),@('Confirm','Yes'))) {
-        $button = New-Object Windows.Forms.Button
-        $button.Text = Get-UiText ('⟦' + $choice[0] + '⟧')
-        $button.DialogResult = $choice[1]
-        $button.UseVisualStyleBackColor = $true
+    $buttons.WrapContents = $false
+    $choices = if ($kind -eq 'Question') { 'Decline','Confirm' } else { 'DialogClose' }
+    foreach ($choice in $choices) {
+        $style = if ($choice -eq 'Decline') { 'default' } else { 'primary' }
+        $button = New-Btn (Get-UiText ('⟦' + $choice + '⟧')) ([int](116*$scaleFactor)) $style
+        $button.Height = [int](38*$scaleFactor)
+        $button.Margin = [Windows.Forms.Padding]::new(10,($buttons.Height-$button.Height),0,0)
+        $button.DialogResult = switch ($choice) { 'Decline' { 'No' } 'Confirm' { 'Yes' } default { 'OK' } }
         $buttons.Controls.Add($button)
-        if ($choice[1] -eq 'No') { $dialog.CancelButton = $button; $dialog.AcceptButton = $button }
+        if ($choice -ne 'Confirm') {
+            $dialog.CancelButton = $button
+            $dialog.AcceptButton = $button
+            $dialog.ActiveControl = $null
+        }
     }
-    $dialog.Padding = New-Object Windows.Forms.Padding(16)
-    $dialog.Controls.Add($body)
-    $dialog.Controls.Add($buttons)
-    try { $r = $dialog.ShowDialog($form) -eq 'Yes' } finally { $dialog.Dispose() }
+    $available = $width - 2*$pad - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 10
+    $measure = [Windows.Forms.TextRenderer]::MeasureText($body.Text,$body.Font,[Drawing.Size]::new($available,0x7fffff),[Windows.Forms.TextFormatFlags]'WordBreak,NoPrefix,TextBoxControl')
+    $fixed = 2*$pad + $title.Height + $buttons.Height
+    $height = $fixed + [Math]::Max($body.Font.Height*3, $measure.Height + $body.Font.Height)
+    $dialog.ClientSize = [Drawing.Size]::new($width,[Math]::Min([int]$height,[int]($limit.Height*0.8)))
+    $dialog.MinimumSize = [Drawing.Size]::new([Math]::Min($width,[int](350*$scaleFactor)),[int]($fixed+5*$body.Font.Height))
+    $dialog.Controls.AddRange(@($body,$title,$buttons))
+    $dialog.ActiveControl = $buttons.Controls[0]
+    $dialog.Add_Disposed({param($sender,$eventArgs) $sender.Tag.Dispose()})
+    $dialog.Tag = $title.Font
+    return $dialog
+}
+function Show-OptimizerDialog([string]$text, [string]$kind) {
+    $dialog = New-OptimizerDialog $text $kind
+    try { return $dialog.ShowDialog($form) } finally { $dialog.Dispose() }
+}
+function Ask-Yes([string]$text) {
+    $r = (Show-OptimizerDialog $text 'Question') -eq 'Yes'
     if ($r) { Play-Sound 'select' } else { Play-Sound 'back' }
     return $r
 }
@@ -1756,7 +1796,8 @@ function New-Btn([string]$text, [int]$w = 170, [string]$kind = 'default') {
         $g.DrawPath($pen, $path)
         $pen.Dispose()
         $path.Dispose()
-        [System.Windows.Forms.TextRenderer]::DrawText($g, $sender.Text, $sender.Font, $sender.ClientRectangle, $fore, $bg, [System.Windows.Forms.TextFormatFlags]'HorizontalCenter, VerticalCenter, EndEllipsis, NoPrefix, SingleLine')
+        $flags = if ($sender.Tag.Wrap) { 'HorizontalCenter, VerticalCenter, WordBreak, NoPrefix' } else { 'HorizontalCenter, VerticalCenter, EndEllipsis, NoPrefix, SingleLine' }
+        [System.Windows.Forms.TextRenderer]::DrawText($g, $sender.Text, $sender.Font, $sender.ClientRectangle, $fore, $bg, [System.Windows.Forms.TextFormatFlags]$flags)
     })
     $b.Add_MouseEnter({ param($sender, $e) if ($sender.Enabled) { Set-BtnTarget $sender 'H' 1.0; Play-Sound 'hover' } })
     $b.Add_MouseLeave({ param($sender, $e) Set-BtnTarget $sender 'H' 0.0; Set-BtnTarget $sender 'P' 0.0 })
@@ -1991,7 +2032,7 @@ function Initialize-BgRunspace {
 
 function Start-Bg {
     param([string]$Title, [scriptblock]$Work, $Data = $null, [scriptblock]$OnDone = $null, [switch]$Silent)
-    if ($script:Bg) {
+    if ($script:Bg -or $script:DupRender) {
         $script:BgQueue.Enqueue(@($Title, $Work, $Data, $OnDone, [bool]$Silent))
         if (-not $Silent) { Set-BusyUi $true $Title }
         return
@@ -2034,7 +2075,7 @@ function Complete-Bg {
         Play-Sound 'error'
         try { $script:txtLog.Visible = $true; $script:btnLog.Text = '⟦Log⟧' } catch {}
     }
-    elseif (-not $bg.Silent -and -not $script:Sync.Cancel) { Play-Sound 'done' }
+    elseif (-not $bg.Silent -and -not $script:Sync.Cancel -and $bg.Title -ne '⟦SearchingForDuplicates⟧') { Play-Sound 'done' }
     if ($script:Sync.Cancel) { Write-Log '⟦Cancelled⟧' }
     if (($script:Sync.Error -or $script:Sync.Cancel) -and -not $script:CloseWhenIdle) {
         if ($bg.Title -in '⟦ApplyingSettings⟧','⟦RestoringSettings⟧') { $script:RefreshAfterFailure = $true }
@@ -2046,6 +2087,9 @@ function Complete-Bg {
             Show-Msg $_.Exception.Message 'Error'
         }
     }
+    if (-not $script:DupRender) { Complete-UiQueue }
+}
+function Complete-UiQueue {
     if ($script:RefreshAfterFailure) { $script:RefreshAfterFailure = $false; Refresh-Tweaks }
     Update-LocalizedControls $form
     if (-not $script:Bg -and $script:BgQueue.Count -gt 0) {
@@ -2557,6 +2601,7 @@ function Send-ToRecycle($row) {
 }
 
 function Find-DuplicateGroups([string]$root,[long]$minBytes) {
+    $scanClock = [Diagnostics.Stopwatch]::StartNew()
     $files = Find-Files $root $minBytes
     $sizes = @{}
     foreach ($file in $files) {
@@ -2611,7 +2656,10 @@ function Find-DuplicateGroups([string]$root,[long]$minBytes) {
             }
         }
     }
+    $Sync.DupScanMs = $scanClock.ElapsedMilliseconds
+    $scanClock.Restart()
     $sorted = @($dups | Sort-Object -Property { $_.Files[0].Length * ($_.Files.Count - 1) } -Descending | Select-Object -First 400)
+    $Sync.DupSortMs = $scanClock.ElapsedMilliseconds
     return $sorted
 }
 
@@ -2760,10 +2808,10 @@ function New-Card {
 $script:MetricFonts = @(foreach ($pt in 17,16,15,14,13,12,11,10,9,8) {
     New-Object Drawing.Font('Segoe UI Semibold', [single]$pt)
 })
-function Set-MetricFont($label) {
+function Set-MetricFont($label,[int]$available = $label.ClientSize.Width) {
     if ($label.Width -lt 1 -or $label.Text.Contains('⟦')) { return }
     foreach ($font in $script:MetricFonts) {
-        if ([Windows.Forms.TextRenderer]::MeasureText($label.Text, $font).Width -le $label.ClientSize.Width) { break }
+        if ([Windows.Forms.TextRenderer]::MeasureText($label.Text, $font).Width -le $available) { break }
     }
     if ($label.Font -ne $font) { $label.Font = $font }
 }
@@ -2781,7 +2829,6 @@ function New-CardLabel([string]$text, [string]$kind) {
             $l.Font = $script:MetricFonts[0]
             $l.AutoEllipsis = $true
             $l.TextAlign = 'MiddleLeft'
-            $l.Add_SizeChanged({ param($sender,$eventArgs) Set-MetricFont $sender })
             $l.Add_TextChanged({ param($sender,$eventArgs) Set-MetricFont $sender })
         }
         'sub'   { $l.AutoEllipsis = $true; $l.Height = 24; $l.ForeColor = $script:Pal.Muted; $l.Font = New-Object System.Drawing.Font('Segoe UI', 9) }
@@ -2857,6 +2904,7 @@ $tlpMetrics.Controls.Add($mUpCard, 2, 0)
 # --- быстрые действия ---
 function New-ActionCard([string]$title, [string]$desc, $button) {
     $c = New-Card
+    $button.Tag.Wrap = $true
     $button.Dock = 'Bottom'
     $button.Height = 36
     $button.Margin = New-Object System.Windows.Forms.Padding(0)
@@ -3028,6 +3076,111 @@ $homeBody.Controls.Add($smartCard)
 $homeBody.Controls.Add((New-Spacer 14))
 $homeBody.Controls.Add($hero)
 $pgHome.Controls.Add($homeBody)
+function Get-WrappedHeight($control,[int]$width) {
+    $bounds = [Drawing.Size]::new([Math]::Max(20,$width-6),10000)
+    $flags = [Windows.Forms.TextFormatFlags]'WordBreak,NoPrefix,TextBoxControl'
+    return [Windows.Forms.TextRenderer]::MeasureText($control.Text,$control.Font,$bounds,$flags).Height + 6
+}
+function Resize-HomeGrid($table,[int]$available,[double]$factor) {
+    $columns = if ($available -lt 650*$factor) { 1 } else { 3 }
+    $rows = 3 / $columns
+    $gap = [int](12*$factor)
+    $table.SuspendLayout()
+    try {
+        if ($table.ColumnCount -ne $columns) {
+            $table.RowCount = 3
+            foreach ($i in 0,1,2) {
+                $table.SetCellPosition($table.Controls[$i],[Windows.Forms.TableLayoutPanelCellPosition]::new(($i % $columns),[int][Math]::Floor($i/$columns)))
+            }
+            $table.ColumnCount=$columns
+            $table.RowCount=$rows
+            $table.ColumnStyles.Clear()
+            $table.RowStyles.Clear()
+            for ($n=0;$n -lt $columns;$n++) { [void]$table.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',[single](100/$columns))) }
+            for ($n=0;$n -lt $rows;$n++) { [void]$table.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',[single](100/$rows))) }
+        }
+        $rowHeight=0
+        foreach ($card in $table.Controls) {
+            $card.Margin=if ($columns -eq 1) { [Windows.Forms.Padding]::new(0,0,0,$gap) } else { [Windows.Forms.Padding]::new(0,0,$gap,0) }
+            $width=[int][Math]::Floor($available/$columns)-$card.Padding.Horizontal-$card.Margin.Horizontal
+            $height=$card.Padding.Vertical+$card.Margin.Vertical+6
+            foreach ($part in $card.Controls) {
+                if ($part -is [Windows.Forms.Label]) {
+                    $part.AutoEllipsis=$false
+                    if ($part -eq $valRam -or $part -eq $valDisk -or $part -eq $valUp) {
+                        Set-MetricFont $part ($width-6)
+                        $part.Width=$width
+                        $part.Height=[Math]::Max([int](38*$factor),(Get-WrappedHeight $part $width))
+                    } else { $part.Height=Get-WrappedHeight $part $width }
+                } elseif ($part -is [Windows.Forms.Button]) {
+                    $part.Height=[Math]::Max([int](38*$factor),((Get-WrappedHeight $part ($width-16))+10))
+                    $height+=$gap
+                }
+                $height+=$part.Height
+            }
+            $rowHeight=[Math]::Max([int]$rowHeight,[int]$height)
+        }
+        $table.Height=($rowHeight+2)*$rows
+    } finally { $table.ResumeLayout($true) }
+}
+function Update-HomeLayout {
+    if ($script:Reflowing -or -not $homeBody.Visible -or $homeBody.ClientSize.Width -lt 150) { return }
+    $script:Reflowing=$true
+    $homeBody.SuspendLayout()
+    try {
+        $factor=$script:Scale
+        $gap=[int](12*$factor)
+        $width=$homeBody.ClientSize.Width
+        $inner=$width-4*$gap
+        $y=2*$gap
+        foreach ($label in $heroTitle,$heroSub) {
+            $label.AutoSize=$false
+            $label.SetBounds(2*$gap,$y,$inner,(Get-WrappedHeight $label $inner))
+            $y=$label.Bottom+$gap
+        }
+        $btnHero.SetBounds(2*$gap,$y,[Math]::Min([int](320*$factor),$inner),[int](44*$factor))
+        $hero.Height=$btnHero.Bottom+2*$gap
+        $narrow=$width -lt 650*$factor
+        $smartWrap.Dock=if ($narrow) {'Bottom'} else {'Right'}
+        $smartWrap.Width=[int](255*$factor)
+        $smartWrap.Height=[int](54*$factor)
+        $btnSmart.SetBounds(0,$gap,[Math]::Min([int](245*$factor),($width-$smartCard.Padding.Horizontal)),[int](40*$factor))
+        $space=$width-$smartCard.Padding.Horizontal
+        $h=$smartCard.Padding.Vertical
+        if ($narrow) { $h+=$smartWrap.Height } else { $space-=$smartWrap.Width+$gap }
+        foreach ($label in $smartCard.Controls) {
+            if ($label -is [Windows.Forms.Label]) {
+                $label.Height=Get-WrappedHeight $label $space
+                $h+=$label.Height
+            }
+        }
+        $smartCard.Height=[Math]::Max([int](102*$factor),[int]($h+$gap))
+        if (-not $narrow) { $btnSmart.Top=[int](($smartCard.Height-$smartCard.Padding.Vertical-$btnSmart.Height)/2) }
+        Resize-HomeGrid $tlpMetrics $width $factor
+        Resize-HomeGrid $tlpActions $width $factor
+        foreach ($row in $themeRow,$fxRow) {
+            $x=0; $y=$gap; $line=[int](32*$factor)
+            $parts = if ($row -eq $fxRow) { $lblFx,$lblAnim,$swAnim,$lblSnd,$swSnd,$languageBox } else { $lblTheme,$lblThLight,$themeSwitch,$lblThDark }
+            foreach ($part in $parts) {
+                if ($x+$part.Width -gt $width) { $x=0; $y+=$line+$gap }
+                $part.Left=$x
+                $part.Top=$y+[int](($line-$part.Height)/2)
+                $x=$part.Right+$gap
+            }
+            $row.Height=$y+$line+$gap
+        }
+        $total=0
+        foreach ($child in $homeBody.Controls) { $total+=$child.Height }
+        $homeBody.AutoScrollMinSize=[Drawing.Size]::new(0,$total+$gap)
+        Update-PageHeader
+    } finally {
+        $homeBody.ResumeLayout($true)
+        $script:Reflowing=$false
+    }
+}
+$homeBody.Add_SizeChanged({Update-HomeLayout})
+$homeBody.Add_VisibleChanged({Update-HomeLayout})
+
 
 function Start-QuickOptimize {
     Go-Page '⟦SystemSettings⟧'
@@ -3797,35 +3950,106 @@ function Invoke-DupSearch {
         param($Req)
         $Sync.Result = @(Find-DuplicateGroups $Req.Root $Req.Min)
     } -OnDone {
-        $sorted = @($script:Sync.Result | Where-Object { $null -ne $_ })
-        $wasted = [long]0
-        $gid = 0
-        $lvD.BeginUpdate()
-        $script:FillingDuplicates = $true
-        try {
-        foreach ($d in $sorted) {
-            $gid++
-            $list = @($d.Files)
-            $wasted += [long]$list[0].Length * ($list.Count - 1)
-            $hdr = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $gid, $list.Count, (Format-Size $list[0].Length)
-            $g = New-Object System.Windows.Forms.ListViewGroup(('g' + $gid), $hdr)
-            [void]$lvD.Groups.Add($g)
-            for ($k = 0; $k -lt $list.Count; $k++) {
-                $f = $list[$k]
-                $it = New-Object System.Windows.Forms.ListViewItem($f.Name)
-                [void]$it.SubItems.Add((Format-Size $f.Length))
-                [void]$it.SubItems.Add($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
-                [void]$it.SubItems.Add($f.DirectoryName)
-                $it.Tag = @{ Path = $f.FullName; Length = $f.Length; GroupId = $gid; Entry = $f; Hash = $d.Hash; Keep = ($k -eq 0) }
-                $it.Group = $g
-                $it.Checked = ($k -gt 0)
-                [void]$lvD.Items.Add($it)
-            }
+        $script:DupRender = @{
+            Groups=$script:Sync.Result; Index=0; Row=0; Wasted=0L
+            Clock=[Diagnostics.Stopwatch]::StartNew(); Peak=0L; Ticks=0
         }
-        } finally { $script:FillingDuplicates = $false; $lvD.EndUpdate() }
-        $lblDupStat.Text = '⟦DuplicateGroups⟧' + $sorted.Count + '⟦Reclaimable⟧' + (Format-Size $wasted)
-        Write-Log ('⟦Duplicates⟧' + $lblDupStat.Text)
+        Set-BusyUi $true '⟦DisplayGroups⟧'
+        $script:dupTimer.Start()
     }
+}
+
+# A group header change in a populated .NET Framework ListView recreates its
+# native handle. Translate detached groups and cells before adding them.
+function Update-DuplicateCaptions($list,[switch]$Renumber) {
+    $groups = [Windows.Forms.ListViewGroup[]]@($list.Groups)
+    $rows = [Windows.Forms.ListViewItem[]]@($list.Items)
+    $membership = @(foreach ($row in $rows) { $row.Group })
+    $list.BeginUpdate()
+    $script:FillingDuplicates = $true
+    try {
+        $list.Items.Clear()
+        $list.Groups.Clear()
+        for ($i=0; $i -lt $rows.Length; $i++) { $rows[$i].Group = $membership[$i] }
+        $number = 0
+        foreach ($group in $groups) {
+            $size = Format-Size $group.Items[0].Tag.Length
+            $sizeText = Get-UiText $size
+            foreach ($member in $group.Items) { $member.SubItems[1].Text = $sizeText }
+            if ($Renumber) {
+                $number++
+                $group.Header = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $number,$group.Items.Count,$size
+            }
+            Update-Caption $group Header
+        }
+    } finally {
+        try {
+            $list.Groups.AddRange($groups)
+            $list.Items.AddRange($rows)
+        } finally {
+            try { $list.EndUpdate() } finally { $script:FillingDuplicates = $false }
+        }
+    }
+}
+
+function Step-DuplicateDisplay {
+    $state = $script:DupRender
+    if (-not $state) { return }
+    $slice = [Diagnostics.Stopwatch]::StartNew()
+    $state.Ticks++
+    $script:FillingDuplicates = $true
+    $lvD.BeginUpdate()
+    try {
+        $added = 0
+        while (-not $script:Sync.Cancel -and $state.Index -lt $state.Groups.Count) {
+            $d = $state.Groups[$state.Index]
+            $gid = $state.Index + 1
+            if ($state.Row -eq 0) {
+                $size = [long]$d.Files[0].Length
+                $state.Wasted += $size * ($d.Files.Count - 1)
+                $state.Size = Format-Size $size
+                $state.SizeText = Get-UiText $state.Size
+                $hdr = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $gid,$d.Files.Count,$state.Size
+                $state.Group = [Windows.Forms.ListViewGroup]::new(('g' + $gid),$hdr)
+                Update-Caption $state.Group Header
+                [void]$lvD.Groups.Add($state.Group)
+            }
+            $f = $d.Files[$state.Row]
+            $it = [Windows.Forms.ListViewItem]::new($f.Name)
+            [void]$it.SubItems.Add($state.SizeText)
+            [void]$it.SubItems.Add($f.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))
+            [void]$it.SubItems.Add($f.DirectoryName)
+            $it.Tag = @{ Path=$f.FullName; Length=$f.Length; GroupId=$gid; Entry=$f; Hash=$d.Hash; Keep=($state.Row -eq 0) }
+            $it.Group = $state.Group
+            $it.Checked = $state.Row -gt 0
+            [void]$lvD.Items.Add($it)
+            $state.Row++
+            if ($state.Row -eq $d.Files.Count) { $state.Index++; $state.Row=0 }
+            $added++
+            if ($added -ge 48 -or $slice.ElapsedMilliseconds -ge 16) { break }
+        }
+    } finally {
+        try { $lvD.EndUpdate() } finally { $script:FillingDuplicates = $false }
+    }
+    $state.Peak = [Math]::Max([long]$state.Peak,$slice.ElapsedMilliseconds)
+    $script:lblStatus.Text = '⟦DisplayGroups⟧' + $state.Index + '⟦Of⟧' + $state.Groups.Count
+    if (-not $script:Sync.Cancel -and $state.Index -lt $state.Groups.Count) { return }
+    $script:dupTimer.Stop()
+    $script:DupRender = $null
+    if ($script:Sync.Cancel) {
+        $lvD.Items.Clear()
+        $lvD.Groups.Clear()
+        Write-Log '⟦Cancelled⟧'
+    } else {
+        $script:Sync.DupRenderMs = $state.Clock.ElapsedMilliseconds
+        $script:Sync.DupPeakMs = $state.Peak
+        $script:Sync.DupTicks = $state.Ticks
+        $lblDupStat.Text = '⟦DuplicateGroups⟧' + $state.Index + '⟦Reclaimable⟧' + (Format-Size $state.Wasted)
+        Write-Log ('⟦Duplicates⟧' + $lblDupStat.Text)
+        Play-Sound 'done'
+    }
+    Set-BusyUi $false ''
+    Complete-UiQueue
 }
 
 function Remove-DupSelected {
@@ -3894,8 +4118,8 @@ function Start-Recycle($selection, [bool]$duplicates) {
                     $group.Items[0].Tag.Keep = $true
                     $size = $group.Items[0].Tag.Length
                     $remaining += $size * ($group.Items.Count - 1)
-                    $group.Header = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $number, $group.Items.Count, (Format-Size $size)
                 }
+                Update-DuplicateCaptions $lvD -Renumber
                 $lblDupStat.Text = '⟦DuplicateGroups⟧' + $number + '⟦Reclaimable⟧' + (Format-Size $remaining)
             } else { $lblLfStat.Text = '⟦FilesShown⟧' + $lvL.Items.Count }
         } finally { $list.EndUpdate() }
@@ -3934,6 +4158,7 @@ function Refresh-Home {
         $up = (Get-Date) - $r.Boot
         $valUp.Text = ('{0}⟦0D1H2MPart2⟧{1}⟦0D1H2MPart3⟧{2}⟦0D1H2MPart4⟧' -f $up.Days, $up.Hours, $up.Minutes)
         $subUp.Text = $r.OS + '⟦Build567⟧' + $r.Build
+        Update-HomeLayout
     }
 }
 function Start-RestorePointBg([string]$desc) {
@@ -4539,7 +4764,13 @@ $hdrSub.AutoSize = $false
 $hdrSub.ForeColor = $script:Pal.Muted
 $hdrSub.Location = New-Object System.Drawing.Point(26, 52)
 $hdrSub.Size = New-Object System.Drawing.Size(900, 32)
-$hdrSub.Anchor = 'Top, Left, Right'
+function Update-PageHeader {
+    $hdrSub.Width=[Math]::Max(80,$hdr.ClientSize.Width-2*$hdrSub.Left)
+    $hdrSub.Height=Get-WrappedHeight $hdrSub $hdrSub.Width
+    $hdr.Height=$hdrSub.Bottom+[int](12*$script:Scale)
+}
+$hdr.Add_SizeChanged({Update-PageHeader})
+$hdrSub.Add_TextChanged({Update-PageHeader})
 $hdr.Controls.AddRange(@($hdrLine, $hdrTitle, $hdrSub))
 $content.Controls.Add($hdr)
 
@@ -4587,8 +4818,8 @@ $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.AutoSize = $false
 $lblStatus.ForeColor = $script:Pal.Muted
 $lblStatus.Location = New-Object System.Drawing.Point(250, 9)
-$lblStatus.Size = New-Object System.Drawing.Size(560, 20)
-$lblStatus.Anchor = 'Top, Left, Right'
+$lblStatus.Height = 20
+$lblStatus.AutoEllipsis = $true
 $btnCancel = New-Btn '⟦Cancel⟧' 90 'danger'
 $btnCancel.Size = New-Object System.Drawing.Size(84, 24)
 $btnCancel.Location = New-Object System.Drawing.Point(($statusBar.Width - 94), 5)
@@ -4599,7 +4830,10 @@ $btnLog.Add_Click({
     $script:txtLog.Visible = -not $script:txtLog.Visible
     if ($script:txtLog.Visible) { $script:btnLog.Text = '⟦Log⟧' } else { $script:btnLog.Text = '⟦Log711⟧' }
 })
-$statusBar.Controls.AddRange(@($sbLine, $btnLog, $prog, $lblStatus, $btnCancel))
+$statusBar.Controls.AddRange(@($sbLine, $btnLog, $prog, $btnCancel, $lblStatus))
+$statusBar.Add_Layout({
+    $lblStatus.Width = [Math]::Max(0, $btnCancel.Left - $lblStatus.Left - 10)
+})
 
 $right = New-Object System.Windows.Forms.Panel
 $right.Dock = 'Fill'
@@ -4768,6 +5002,8 @@ function Show-Page([int]$i) {
     Set-NativeTheme
     $script:hdrTitle.Text = [string]$script:Pages[$i].Tag.Title
     $script:hdrSub.Text = [string]$script:Pages[$i].Tag.Subtitle
+    Update-PageHeader
+    if ($i -eq 0) { Update-HomeLayout }
     if ($snap) { Start-Fade $script:content $snap 170 $false ([int](18 * $script:Scale)) }
     switch ($script:Pages[$i].Tag.Title) {
         '⟦Home⟧' { Refresh-Home }
@@ -4783,7 +5019,7 @@ function Set-MenuSelected([int]$i) {
     Show-Page $i
 }
 
-$form.MinimumSize = New-Object System.Drawing.Size(1000, 640)
+$form.MinimumSize = New-Object System.Drawing.Size(900, 600)
 $form.Controls.Add($right)
 $form.Controls.Add($side)
 try { $form.Icon = [System.Drawing.Icon]::FromHandle((New-AppBitmap 64).GetHicon()) } catch {}
@@ -4795,6 +5031,8 @@ $form.Add_FormClosing({
         $script:CloseWhenIdle = $true
         return
     }
+    $script:dupTimer.Stop()
+    $script:DupRender = $null
     try { $script:bgTimer.Stop() } catch {}
     try { $script:fxTimer.Stop() } catch {}
     try { [void][Native.Win]::timeEndPeriod(1) } catch {}
@@ -4806,6 +5044,20 @@ $form.Add_FormClosing({
 })
 
 # таймер окна: выводит журнал из фоновых потоков и забирает результат завершённых операций
+$script:dupTimer = [Windows.Forms.Timer]::new()
+$script:dupTimer.Interval = 15
+$script:dupTimer.Add_Tick({
+    try { Step-DuplicateDisplay } catch {
+        $script:dupTimer.Stop()
+        $script:DupRender = $null
+        $lvD.Items.Clear()
+        $lvD.Groups.Clear()
+        Set-BusyUi $false ''
+        Write-Log ('⟦CouldNotProcessTheResult⟧' + $_.Exception.Message)
+        Show-Msg $_.Exception.Message 'Error'
+        Complete-UiQueue
+    }
+})
 $script:bgTimer = New-Object System.Windows.Forms.Timer
 $script:bgTimer.Interval = 150
 $script:bgTimer.Add_Tick({
@@ -4862,6 +5114,7 @@ $form.Add_Shown({
     # окно не больше рабочей области экрана
     try {
         $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        $form.MinimumSize = [Drawing.Size]::new([Math]::Min(900,$wa.Width-20),[Math]::Min(600,$wa.Height-20))
         if ($form.Width -gt $wa.Width) { $form.Width = $wa.Width - 20 }
         if ($form.Height -gt $wa.Height) { $form.Height = $wa.Height - 20 }
         $form.Left = $wa.Left + [int](($wa.Width - $form.Width) / 2)
@@ -4922,11 +5175,17 @@ $form.Add_Shown({
             Invoke-DupSearch
             if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Duplicate search timed out' }
             Complete-Bg
+            $script:dupTimer.Stop()
+            while ($script:DupRender) { Step-DuplicateDisplay }
             if ($lvD.Items.Count -ne 2 -or $lvD.Groups.Count -ne 1) { throw 'Duplicate search UI smoke test failed' }
             $lvD.Items[0].Checked = $true
             if ($lvD.CheckedItems.Count -ne 1) { throw ("Duplicate selection guard failed. Checked=" + $lvD.CheckedItems.Count + ', members=' + $lvD.Groups[0].Items.Count) }
             Set-UiLanguage 'en'
-            if ($lvD.CheckedItems.Count -ne 1 -or $lvD.Groups[0].Header -notlike 'Group 1*') { throw 'Duplicate localization failed' }
+            if ($lvD.CheckedItems.Count -ne 1 -or $lvD.Groups[0].Header -notlike 'Group 1*') { throw ("Duplicate localization failed: checked=" + $lvD.CheckedItems.Count + " groups=" + $lvD.Groups.Count + " header=" + $lvD.Groups[0].Header + " members=" + $lvD.Groups[0].Items.Count) }
+            if ($UiTest) {
+                . (Join-Path $PSScriptRoot 'Tests/UiScenarios.ps1')
+                Test-UiScenarios
+            }
             $script:SmokePassed = $true
         } catch { Write-Log ($_.Exception.Message + [Environment]::NewLine + $_.ScriptStackTrace) }
         $form.Close()
@@ -4945,6 +5204,7 @@ try {
     throw
 }
 
+$script:dupTimer.Dispose()
 $script:bgTimer.Dispose()
 $script:fxTimer.Dispose()
 $form.Dispose()
@@ -4952,6 +5212,7 @@ foreach ($font in $script:MetricFonts) { $font.Dispose() }
 $script:InstanceLock.Dispose()
 if ($SmokeTest) {
     if (-not $script:SmokePassed) { exit 1 }
+    if ($UiTest) { exit 17 }
     $testDirectory = Get-Item -LiteralPath $script:LogDir
     if ($testDirectory.Parent.FullName -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         $testDirectory.Name -match '^WinOptimizer-test-[0-9a-f]{32}$' -and -not (Test-LinkPath $testDirectory.FullName)) {

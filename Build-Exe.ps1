@@ -29,7 +29,7 @@ try {
     $compiler = Get-Command ps2exe\Invoke-PS2EXE -ErrorAction Stop
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'WinOptimizer.ps1'))
     # Only the tracked, literal includes are compiled into the executable.
-    foreach ($part in @('Core/TweakState.ps1','Core/Localization.ps1')) {
+    foreach ($part in @('Core/TweakState.ps1','Core/Localization.ps1','Tests/UiScenarios.ps1')) {
         $marker = ". (Join-Path " + '$PSScriptRoot' + " '$part')"
         if (-not $source.Contains($marker)) { throw "Missing include: $part" }
         $source = $source.Replace($marker, [IO.File]::ReadAllText((Join-Path $PSScriptRoot $part)))

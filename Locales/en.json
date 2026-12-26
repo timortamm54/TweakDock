@@ -1,4 +1,10 @@
 ﻿{
+  "DisplayGroups": "Displaying groups: ",
+  "DialogQuestion": "Confirm action",
+  "DialogWarning": "Warning",
+  "DialogError": "Error",
+  "DialogInformation": "Information",
+  "DialogClose": "Close",
   "AdministratorPrivilegesAreRequired": "Administrator privileges are required.",
   "Winoptimizer": "WinOptimizer",
   "WinoptimizerIsAlreadyRunning": "WinOptimizer is already running.",
