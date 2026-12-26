@@ -215,9 +215,18 @@ try {
     }
     Start-Sleep 15
     Test-GuestHealth 'Final'
-    $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$start} -ErrorAction SilentlyContinue |
-        Where-Object { $_.Id -in 1000,1001,1002,1026 -and $_.ProviderName -in 'Application Error','Windows Error Reporting','Application Hang','.NET Runtime' })
-    foreach ($event in $events) { Report-Guest ("EVENT $($event.Id) " + ($event.Message -split '\r?\n' | Select-Object -First 2) -join ' ') }
+    # Do not silently pass if the event log is inaccessible.
+    $events=@()
+    try {
+        $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$start;Id=1000,1001,1002,1026} -ErrorAction Stop |
+            Where-Object { $_.ProviderName -in 'Application Error','Windows Error Reporting','Application Hang','.NET Runtime' })
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    }
+    foreach ($event in $events) {
+        $summary=($event.Message -split '\r?\n' | Where-Object { $_ } | Select-Object -First 8) -join ' '
+        Report-Guest ("EVENT {0:s} #{1} {2} {3} {4}" -f $event.TimeCreated,$event.RecordId,$event.ProviderName,$event.Id,$summary)
+    }
     Assert-Guest ($events.Count -eq 0) 'No Application Error, Hang, WER or .NET crash events'
 } finally {
     if ($script:BgRs) { $script:BgRs.Dispose() }
