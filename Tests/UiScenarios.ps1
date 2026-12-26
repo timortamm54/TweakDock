@@ -1,5 +1,6 @@
 ﻿# Called only by -UiTest. Keep the synthetic inputs and log for inspection.
 function Save-UiProbe($window,$name) {
+    [Windows.Forms.Application]::DoEvents()
     $bmp = [Drawing.Bitmap]::new($window.Width,$window.Height)
     try {
         $window.DrawToBitmap($bmp,[Drawing.Rectangle]::new(0,0,$bmp.Width,$bmp.Height))
@@ -17,16 +18,15 @@ function Test-UiScenarios {
     $nudDup.Minimum=0
     $nudDup.Value=0
     $txtDup.Text=$folder
-    $script:bgTimer.Stop()
-    $script:fxTimer.Stop()
     foreach ($count in 382,1582) {
         if ($count -gt 382) {
             for ($i=0; $i -lt 1200; $i++) {
+                if ($i % 64 -eq 0) { [Windows.Forms.Application]::DoEvents() }
                 [IO.File]::WriteAllBytes("$folder\extra-$i.bin",[BitConverter]::GetBytes([int]0))
             }
         }
         Invoke-DupSearch
-        if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(120000)) { throw 'Duplicate scan timeout' }
+        if (-not (Wait-TestOperation $script:Bg.Handle 120000)) { throw 'Duplicate scan timeout' }
         $uiClock=[Diagnostics.Stopwatch]::StartNew()
         Complete-Bg
         while ($script:DupRender) {
@@ -40,6 +40,7 @@ function Test-UiScenarios {
         $first=$lvD.Items[0]
         $uiClock.Restart()
         Set-UiLanguage 'ru'
+        [Windows.Forms.Application]::DoEvents()
         if ($lvD.Groups[0].Header -notlike 'Набор 1*') { throw ('Wrong header '+$lvD.Groups[0].Header) }
         Set-UiLanguage 'en'
         Write-Log "QA language roundtripMs=$($uiClock.ElapsedMilliseconds) checked=$($lvD.CheckedItems.Count)"
@@ -49,7 +50,7 @@ function Test-UiScenarios {
         }
     }
     Invoke-DupSearch
-    if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(120000)) { throw 'Cancel setup timeout' }
+    if (-not (Wait-TestOperation $script:Bg.Handle 120000)) { throw 'Cancel setup timeout' }
     Complete-Bg
     Step-DuplicateDisplay
     if (-not $script:DupRender -or -not $lvD.Items.Count) { throw 'Expected partial list' }
@@ -62,7 +63,7 @@ function Test-UiScenarios {
     if ($lvD.Items.Count -or $lvD.Groups.Count -or $script:dupTimer.Enabled -or $script:DupRender) { throw 'Render cancellation failed' }
     Write-Log 'QA cancel PASS'
     Set-MenuSelected 0
-    if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(60000)) { throw 'Home timeout' }
+    if (-not (Wait-TestOperation $script:Bg.Handle 60000)) { throw 'Home timeout' }
     Complete-Bg
     Test-ReleaseBanner
     foreach ($zoom in 1,1.5) {
@@ -136,7 +137,8 @@ function Test-ReleaseBanner {
     $body=(Get-Command Read-ReleaseBytes).Definition.Replace('FIXTURE',$script:FixtureBody)
     Set-Item Function:Read-ReleaseBytes -Value ([scriptblock]::Create($body))
     Start-UpdateRequest
-    if (-not $script:UpdateJob.Handle.AsyncWaitHandle.WaitOne(15000)) {throw 'Update worker timeout'}
+    $updateTimer.Stop()
+    if (-not (Wait-TestOperation $script:UpdateJob.Handle 15000)) {throw 'Update worker timeout'}
     Receive-UpdateResult
     if (-not $updateBanner.Visible -or $updateText.Text -notmatch 'Faster search') {throw 'Missing update banner'}
     Set-UiLanguage 'ru'
@@ -146,7 +148,8 @@ function Test-ReleaseBanner {
     if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Deferral failed'}
     Set-Item Function:Read-ReleaseBytes -Value {throw 'Simulated offline'}
     Start-UpdateRequest
-    if (-not $script:UpdateJob.Handle.AsyncWaitHandle.WaitOne(15000)) {throw 'Offline timeout'}
+    $updateTimer.Stop()
+    if (-not (Wait-TestOperation $script:UpdateJob.Handle 15000)) {throw 'Offline timeout'}
     Receive-UpdateResult
     if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Offline UI failed'}
     Write-Log 'QA banner, defer, offline PASS'

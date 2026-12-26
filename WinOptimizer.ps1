@@ -5201,6 +5201,15 @@ Convert-Tree $form $m0
 Update-LanguagePicker
 Update-LocalizedControls $form -Initialize
 
+# Only used by the self-test, which manually consumes completed operations.
+function Wait-TestOperation($handle,[int]$timeout) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (-not $handle.AsyncWaitHandle.WaitOne(30)) {
+        if ($clock.ElapsedMilliseconds -gt $timeout) { return $false }
+        [Windows.Forms.Application]::DoEvents()
+    }
+    return $true
+}
 $form.Add_Shown({
     Set-NativeTheme
     # консоль остаётся видимой при запуске (чтобы были видны ошибки), после старта окна прячем её
@@ -5217,9 +5226,11 @@ $form.Add_Shown({
     Write-Log '⟦WinoptimizerStartedSelectAPageFrom⟧'
     Initialize-BgRunspace
     if ($SmokeTest) {
+        $script:bgTimer.Stop()
+        $script:fxTimer.Stop()
         try {
             Refresh-Tweaks
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(180000)) { throw ('Tweak inspection timed out: ' + $script:Sync.Progress) }
+            if (-not (Wait-TestOperation $script:Bg.Handle 180000)) { throw ('Tweak inspection timed out: ' + $script:Sync.Progress) }
             Complete-Bg
             if ($lvT.Items.Count -ne $script:Tweaks.Count) { throw 'Tweak inventory failed' }
             if ($script:UiOptions.Language -ne 'ru') { throw 'Default language must be Russian' }
@@ -5250,7 +5261,7 @@ $form.Add_Shown({
             } finally { $probe.Dispose() }
             $script:FxSound = $false
             Start-SoundGen
-            if ($script:SoundGen -and -not $script:SoundGen.Handle.AsyncWaitHandle.WaitOne(60000)) { throw 'Sound worker timed out' }
+            if ($script:SoundGen -and -not (Wait-TestOperation $script:SoundGen.Handle 60000)) { throw 'Sound worker timed out' }
             Check-SoundGen
             if (-not (Test-SoundFiles)) { throw 'Sound generation failed' }
             $testFolder = [IO.Directory]::CreateDirectory((Join-Path $script:LogDir 'Тест файлов')).FullName
@@ -5260,14 +5271,14 @@ $form.Add_Shown({
             $txtLf.Text = $testFolder
             $nudLf.Value = 1
             Invoke-LargeSearch
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Large search timed out' }
+            if (-not (Wait-TestOperation $script:Bg.Handle 30000)) { throw 'Large search timed out' }
             Complete-Bg
             if ($lvL.Items.Count -ne 2) { throw 'Large search UI smoke test failed' }
             Set-MenuSelected 6
             [void]$lvD.Handle
             $txtDup.Text = $testFolder
             Invoke-DupSearch
-            if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Duplicate search timed out' }
+            if (-not (Wait-TestOperation $script:Bg.Handle 30000)) { throw 'Duplicate search timed out' }
             Complete-Bg
             $script:dupTimer.Stop()
             while ($script:DupRender) { Step-DuplicateDisplay }
