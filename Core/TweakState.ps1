@@ -5,7 +5,7 @@ function Get-ValueSnapshot($path, $name) {
     while (-not (Test-Path -LiteralPath $parent -ErrorAction Stop)) {
         $missing += $parent
         $parent = Split-Path -Parent $parent
-        if (-not $parent) { throw "Registry hive unavailable: $path" }
+        if (-not $parent) { throw "⟦UnsupportedSetting⟧$path" }
     }
     $entry = @{ Path = $path; Name = $name; Missing = $missing; Exists = $false }
     if ($missing.Count) { return $entry }
@@ -37,7 +37,7 @@ function Restore-ValueSnapshot($entry) {
     $read = Get-ValueSnapshot $entry.Path $entry.Name
     if ($entry.Exists -ne $read.Exists -or $entry.Kind -ne $read.Kind -or
         (ConvertTo-Json $entry.Value -Compress) -cne (ConvertTo-Json $read.Value -Compress)) {
-        throw "Registry verification failed: $($entry.Path) [$($entry.Name)]"
+        throw "⟦VerifyFailed⟧$($entry.Path) [$($entry.Name)]"
     }
 }
 
@@ -53,7 +53,7 @@ function Get-TweakSnapshot($t) {
         $state.Values = @(foreach ($item in $t.Items) { Get-ValueSnapshot $item[0] $item[1] })
     } elseif ($t.Svc) {
         $service = Get-Service -Name $t.Svc -ErrorAction Stop
-        if ($service.Status -notin 'Stopped','Running') { throw "Service busy: $($t.Svc)" }
+        if ($service.Status -notin 'Stopped','Running') { throw "⟦VolatileState⟧$($t.Svc)" }
         $path = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc
         $state.Start = (Get-ValueSnapshot $path 'Start').Value
         $state.Delay = Get-ValueSnapshot $path 'DelayedAutoStart'
@@ -62,40 +62,42 @@ function Get-TweakSnapshot($t) {
         $state.Tasks = @(foreach ($task in (Get-ExistingTasks $t.Tasks)) {
             @{ Path = $task.TaskPath; Name = $task.TaskName; Enabled = $task.State -ne 'Disabled' }
         })
-        if (-not $state.Tasks.Count) { throw 'Scheduled tasks unavailable' }
+        if (-not $state.Tasks.Count) { throw '⟦UnsupportedSetting⟧ (Task Scheduler)' }
     } else {
         switch ($t.Id) {
             { $_ -in 'power','aspm','usbsuspend' } {
                 $active = Invoke-PowerCfg @('/getactivescheme')
-                if ($active -notmatch $guidRx) { throw 'Active power plan unavailable' }
+                if ($active -notmatch $guidRx) { throw '⟦UnsupportedSetting⟧ (powercfg)' }
                 $state.Scheme = $Matches[1]
                 if ($_ -ne 'power') {
                     if ($_ -eq 'aspm') { $state.Sub = '501a4d13-42af-4429-9fd1-a8218c268e20'; $state.Set = 'ee12f906-d277-404b-b6da-e5fa1a576df5' }
                     else { $state.Sub = '2a737441-1930-4402-8d77-b2bebba308a3'; $state.Set = '48e6b7a6-50f5-4782-a5d4-53bb8f07e226' }
                     $state.AC = Get-PowerAC $state.Sub $state.Set
-                    if ($null -eq $state.AC) { throw 'AC power setting unavailable' }
+                    if ($null -eq $state.AC) { throw '⟦UnsupportedSetting⟧ (AC)' }
                 }
             }
             'defcpu' {
                 $pref = Get-MpPreference -ErrorAction Stop
-                if ($null -eq $pref.EnableLowCpuPriority) { throw 'Defender preference unavailable' }
+                if ($null -eq $pref.EnableLowCpuPriority) { throw '⟦UnsupportedSetting⟧ (Defender)' }
                 $state.Load = $pref.ScanAvgCPULoadFactor
                 $state.Low = $pref.EnableLowCpuPriority
             }
             'memcomp' { $state.Memory = (Get-MMAgent -ErrorAction Stop).MemoryCompression }
             'hiber' {
                 $state.Hibernate = (Get-ValueSnapshot 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HibernateEnabled').Value
-                $state.FileType = (Get-ValueSnapshot 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HiberFileType').Value
-                if ($null -eq $state.Hibernate) { throw 'Hibernation state unavailable' }
+                $state.FileType = [Native.Win]::HibernationFileType()
+                $state.SizeSetting = Get-ValueSnapshot 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HiberFileSizePercent'
+                $state.FastStart = Get-ValueSnapshot 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' 'HiberbootEnabled'
+                if ($null -eq $state.Hibernate) { throw '⟦UnsupportedSetting⟧ (powercfg /h)' }
             }
             { $_ -in 'lastaccess','ntfs8dot3' } {
                 $field = 'NtfsDisable8dot3NameCreation'
                 if ($_ -eq 'lastaccess') { $field = 'NtfsDisableLastAccessUpdate' }
                 $raw = (Get-ValueSnapshot 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' $field).Value
-                if ($null -eq $raw) { throw "Unavailable: $field" }
+                if ($null -eq $raw) { throw "⟦UnsupportedSetting⟧$field" }
                 $state.Mode = $raw -band 3
             }
-            default { throw "Snapshot unavailable: $($t.Id)" }
+            default { throw "⟦UnsupportedSetting⟧$($t.Id)" }
         }
     }
     return $state
@@ -103,7 +105,7 @@ function Get-TweakSnapshot($t) {
 
 function Restore-TweakSnapshot($t, $state) {
     $ErrorActionPreference = 'Stop'
-    if ($state.Id -ne $t.Id) { throw 'Journal ID mismatch' }
+    if ($state.Id -ne $t.Id) { throw '⟦JournalMismatch⟧' }
     if ($t.Items) {
         for ($i = $state.Values.Count - 1; $i -ge 0; $i--) { Restore-ValueSnapshot $state.Values[$i] }
     } elseif ($t.Svc) {
@@ -112,13 +114,13 @@ function Restore-TweakSnapshot($t, $state) {
         Restore-ValueSnapshot $state.Delay
         if ($state.Running) { Start-Service $t.Svc } else { Stop-Service $t.Svc }
         $actual = Get-TweakSnapshot $t
-        if ($actual.Start -ne $state.Start -or $actual.Running -ne $state.Running) { throw "Service verification failed: $($t.Svc)" }
+        if ($actual.Start -ne $state.Start -or $actual.Running -ne $state.Running) { throw "⟦VerifyFailed⟧$($t.Svc)" }
     } elseif ($t.Tasks) {
         foreach ($task in $state.Tasks) {
             if ($task.Enabled) { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
             else { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
             $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name
-            if (($read.State -ne 'Disabled') -ne $task.Enabled) { throw "Task verification failed: $($task.Name)" }
+            if (($read.State -ne 'Disabled') -ne $task.Enabled) { throw "⟦VerifyFailed⟧$($task.Name)" }
         }
     } else {
         switch ($t.Id) {
@@ -128,7 +130,7 @@ function Restore-TweakSnapshot($t, $state) {
                 if ((Invoke-PowerCfg @('/getactivescheme')) -match $state.Scheme) { [void](Invoke-PowerCfg @('/setactive',$state.Scheme)) }
                 $read = Invoke-PowerCfg @('/query',$state.Scheme,$state.Sub,$state.Set)
                 $hex = [regex]::Matches($read,'0x[0-9a-fA-F]{8}')
-                if ($hex.Count -lt 2 -or [Convert]::ToInt32($hex[$hex.Count-2].Value,16) -ne $state.AC) { throw 'AC power setting verification failed' }
+                if ($hex.Count -lt 2 -or [Convert]::ToInt32($hex[$hex.Count-2].Value,16) -ne $state.AC) { throw '⟦VerifyFailed⟧ (AC)' }
                 return
             }
             'defcpu' { Set-MpPreference -ScanAvgCPULoadFactor $state.Load -EnableLowCpuPriority $state.Low }
@@ -136,11 +138,15 @@ function Restore-TweakSnapshot($t, $state) {
             'hiber' {
                 if ($state.Hibernate) {
                     [void](Invoke-PowerCfg @('/h','on'))
-                    if ($null -ne $state.FileType) {
-                        $type = if ($state.FileType -eq 0) { 'reduced' } else { 'full' }
+                    if ($state.FileType -in 1,2) {
+                        $type = if ($state.FileType -eq 1) { 'reduced' } else { 'full' }
+                        [void](Invoke-PowerCfg @('/h','/size','0'))
                         [void](Invoke-PowerCfg @('/h','/type',$type))
+                        if ($type -eq 'full' -and $state.SizeSetting.Value -gt 0) { [void](Invoke-PowerCfg @('/h','/size',$state.SizeSetting.Value)) }
                     }
                 } else { [void](Invoke-PowerCfg @('/h','off')) }
+                Restore-ValueSnapshot $state.SizeSetting
+                Restore-ValueSnapshot $state.FastStart
             }
             { $_ -in 'lastaccess','ntfs8dot3' } {
                 $field = if ($_ -eq 'lastaccess') { 'disablelastaccess' } else { 'disable8dot3' }
@@ -149,7 +155,7 @@ function Restore-TweakSnapshot($t, $state) {
             }
         }
         $read = Get-TweakSnapshot $t
-        foreach ($key in $state.Keys) { if ($read[$key] -ne $state[$key]) { throw "Verification failed: $($t.Id) / $key" } }
+        foreach ($key in $state.Keys) { if ($key -in 'SizeSetting','FastStart') { continue }; if ($read[$key] -ne $state[$key]) { throw "⟦VerifyFailed⟧$($t.Id) / $key" } }
     }
 }
 
@@ -164,33 +170,74 @@ function Save-TweakJournal($journal) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     Set-Reg "HKLM:\SOFTWARE\WinOptimizer\Transactions\$sid" 'Journal' ([Management.Automation.PSSerializer]::Serialize($journal,16)) String
 }
+function Assert-TweakCompatible($change) {
+    $t = $change.T
+    if (-not $change.Enable) { return }
+    if ($t.Svc -in 'Spooler','WSearch','LanmanServer') { throw ('⟦NoDependents⟧' + $t.Svc) }
+    if ($t.Svc -and (Get-Service $t.Svc -ErrorAction Stop).DependentServices.Count) { throw ('⟦Dependency⟧' + $t.Svc) }
+    if ($t.Id -eq 'hags' -and -not [Native.Win]::SupportsGpuScheduling()) { throw '⟦UnsupportedSetting⟧ HAGS' }
+    if ($t.Id -eq 'hvci' -and (Get-Service -Name vgk -ErrorAction SilentlyContinue)) { throw '⟦Conflict⟧ Vanguard / HVCI' }
+    if ($t.Id -in 'gamesprof','sysresp','nagle') {
+        foreach ($i in $t.Items) {
+            if (-not (Test-Path -LiteralPath $i[0] -ErrorAction Stop)) { throw ('⟦UnsupportedSetting⟧' + $t.Id) }
+        }
+    }
+}
+
+function Assert-TweakTarget($t,[bool]$enabled) {
+    if ($t.Items) {
+        foreach ($i in $t.Items) {
+            $expected = if ($enabled) { $i[2] } else { $i[3] }
+            $actual = Get-ValueSnapshot $i[0] $i[1]
+            if ($null -eq $expected) {
+                if ($actual.Exists) { throw ('⟦VerifyFailed⟧' + $i[1]) }
+            } elseif (-not $actual.Exists -or $actual.Kind -ne $i[4] -or [string]$actual.Value -cne [string]$expected) {
+                throw ('⟦VerifyFailed⟧' + $i[1])
+            }
+        }
+    } elseif ($t.Tasks) {
+        $state = Get-TweakSnapshot $t
+        foreach ($task in $state.Tasks) { if ($task.Enabled -eq $enabled) { throw ('⟦VerifyFailed⟧' + $task.Name) } }
+    } elseif ((Test-Tweak $t -Strict) -ne $enabled) { throw ('⟦VerifyFailed⟧' + $t.Id) }
+    if ($t.Svc -and $enabled -and (Get-Service $t.Svc).Status -ne 'Stopped') { throw ('⟦VerifyFailed⟧' + $t.Svc) }
+}
+
 function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
     $ErrorActionPreference = 'Stop'
     $journal = Read-TweakJournal
     if ($undo) {
+        if (-not $journal.Last.Count) { throw '⟦NoBatch⟧' }
+        $journal.Pending = $true
+        Save-TweakJournal $journal
         for ($i = $journal.Last.Count - 1; $i -ge 0; $i--) {
             $entry = $journal.Last[$i]
             $t = $catalog | Where-Object Id -eq $entry.Before.Id | Select-Object -First 1
-            if (-not $t) { throw "Tweak unavailable: $($entry.Before.Id)" }
+            if (-not $t) { throw "⟦UnsupportedSetting⟧$($entry.Before.Id)" }
             Restore-TweakSnapshot $t $entry.Before
             if ($entry.Baseline) { $journal.Baseline[$t.Id] = $entry.Baseline } else { $journal.Baseline.Remove($t.Id) }
             $journal.Last = @($journal.Last | Select-Object -First $i)
             Save-TweakJournal $journal
-            Write-Log ('Возвращено: ' + $t.Name)
+            Write-Log ('⟦Restored⟧' + $t.Name)
         }
         $journal.Pending = $false
         Save-TweakJournal $journal
         return
     }
-    if ($journal.Pending) { throw 'Сначала отмените незавершённый набор изменений.' }
+    if ($journal.Pending) { throw '⟦UndoPending⟧' }
+    foreach ($change in $changes) { Assert-TweakCompatible $change }
+    $ids = @($changes | ForEach-Object { $_.T.Id })
+    if ($ids -contains 'hiber' -and $ids -contains 'faststart') { throw '⟦Conflict⟧ Fast Startup / Hibernate' }
+    # Switch power plans before applying plan-specific AC preferences.
+    $changes = @($changes | Where-Object { $_.T.Id -eq 'power' }) + @($changes | Where-Object { $_.T.Id -ne 'power' })
     $first = $true
     foreach ($c in $changes) {
         if ($Sync.Cancel) { break }
         $t = $c.T
-        $Sync.Progress = 'Применяю: ' + $t.Name
+        $Sync.Progress = '⟦Applying⟧' + $t.Name
         $before = Get-TweakSnapshot $t
-        if ($t.Svc -and $c.Enable -and @( (Get-Service $t.Svc).DependentServices | Where-Object Status -ne Stopped ).Count) { throw "Active service dependencies: $($t.Svc)" }
-        if ($first) { $journal.Last = @(); $first = $false }
+        if ($t.Svc -and $c.Enable -and @( (Get-Service $t.Svc).DependentServices | Where-Object Status -ne Stopped ).Count) { throw "⟦Dependency⟧$($t.Svc)" }
+        $priorBatch = $null
+        if ($first) { $priorBatch = $journal.Last; $journal.Last = @(); $first = $false }
         $old = $journal.Baseline[$t.Id]
         $journal.Last += @{ Before = $before; Baseline = $old }
         $journal.Pending = $true
@@ -199,17 +246,18 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
             if (-not $c.Enable -and $old) { Restore-TweakSnapshot $t $old }
             else {
                 Invoke-Tweak $t $c.Enable
-                if ((Test-Tweak $t -Strict) -ne $c.Enable) { throw "Verification failed: $($t.Id)" }
+                Assert-TweakTarget $t $c.Enable
             }
-            if ($c.Enable) { $journal.Baseline[$t.Id] = $before } else { $journal.Baseline.Remove($t.Id) }
+            if ($c.Enable) { if (-not $old) { $journal.Baseline[$t.Id] = $before } } else { $journal.Baseline.Remove($t.Id) }
             $journal.Pending = $false
             Save-TweakJournal $journal
-            Write-Log ('Применено: ' + $t.Name)
+            Write-Log ('⟦Applied⟧' + $t.Name)
         } catch {
             $failure = $_
             Write-Log ("$($t.Name): " + $failure.Exception.Message)
-            Restore-TweakSnapshot $t $before
+            try { Restore-TweakSnapshot $t $before } catch { throw ("⟦PartialRollback⟧" + $failure.Exception.Message + " / " + $_.Exception.Message) }
             $journal.Last = @($journal.Last | Select-Object -First ($journal.Last.Count - 1))
+            if ($priorBatch) { $journal.Last = $priorBatch }
             if ($old) { $journal.Baseline[$t.Id] = $old } else { $journal.Baseline.Remove($t.Id) }
             $journal.Pending = $false
             Save-TweakJournal $journal
