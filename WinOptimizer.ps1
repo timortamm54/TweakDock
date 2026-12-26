@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Графическая программа на PowerShell 5.1 (Windows Forms) без внешних зависимостей:
-    очистка мусора, ~70 обратимых настроек системы, удаление встроенных приложений,
+    очистка мусора, настройка системы с журналом отката, удаление встроенных приложений,
     автозагрузка, поиск крупных файлов и дубликатов, диагностика, светлая и тёмная тема.
 
     Версия : 1.1
@@ -14,7 +14,7 @@
              либо: powershell -NoProfile -ExecutionPolicy Bypass -File WinOptimizer.ps1
     Данные : C:\ProgramData\WinOptimizer (журнал, резервная копия служб, настройки, звуки)
 
-    ВНИМАНИЕ: программа изменяет системные настройки. Перед применением создаётся точка восстановления.
+    ВНИМАНИЕ: программа изменяет системные настройки. Перед применением проверяется создание точки восстановления.
     Отменить можно последний набор системных настроек. Удаление приложений и очистка требуют отдельного подтверждения.
 #>
 # ==========================================================================
@@ -96,6 +96,23 @@ $script:Scale = 1.0
 try { $g0 = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:Scale = [double]($g0.DpiX / 96.0); $g0.Dispose() } catch {}
 
 # ---------- 0. Права администратора ----------
+$script:LogDir  = Join-Path $env:ProgramData 'WinOptimizer'
+if ($SmokeTest) { $script:LogDir = Join-Path ([IO.Path]::GetTempPath()) ('WinOptimizer-test-' + [guid]::NewGuid().ToString('N')) }
+$script:LogFile = Join-Path $script:LogDir 'log.txt'
+$script:SettingsFile = Join-Path $script:LogDir 'settings.txt'
+function Get-Setting([string]$key, [string]$default = '') {
+    try {
+        if (Test-Path -LiteralPath $script:SettingsFile) {
+            foreach ($l in (Get-Content -LiteralPath $script:SettingsFile)) {
+                $p = $l -split '=', 2
+                if ($p.Count -eq 2 -and $p[0].Trim() -eq $key) { return $p[1].Trim() }
+            }
+        }
+    } catch { [Diagnostics.Trace]::TraceWarning($_.Exception.Message) }
+    return $default
+}
+$savedLanguage = Get-Setting 'language' 'ru'
+if ($savedLanguage -in 'ru','en') { $script:UiOptions.Language = $savedLanguage }
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $SmokeTest -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     try {
@@ -107,9 +124,6 @@ if (-not $SmokeTest -and -not $principal.IsInRole([Security.Principal.WindowsBui
 }
 
 # ---------- 1. Журнал ----------
-$script:LogDir  = Join-Path $env:ProgramData 'WinOptimizer'
-if ($SmokeTest) { $script:LogDir = Join-Path ([IO.Path]::GetTempPath()) ('WinOptimizer-test-' + [guid]::NewGuid().ToString('N')) }
-$script:LogFile = Join-Path $script:LogDir 'log.txt'
 if (-not (Test-Path $script:LogDir)) { New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null }
 $script:txtLog = $null
 $script:InstanceLock = New-Object Threading.Mutex($false, 'Global\WinOptimizer.SystemChanges.1')
@@ -349,7 +363,7 @@ function Test-Tweak($t, [switch]$Strict) {
     }
 }
 
-function Invoke-Tweak($t, [bool]$enable) {
+function Invoke-Tweak($t, [bool]$enable, $before) {
     if ($t.Items) {
         foreach ($i in $t.Items) {
             if ($enable) { Set-Reg $i[0] $i[1] $i[2] $i[4] }
@@ -357,7 +371,6 @@ function Invoke-Tweak($t, [bool]$enable) {
             else { Set-Reg $i[0] $i[1] $i[3] $i[4] }
         }
     } elseif ($t.Svc) {
-        $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc
         if ($enable) {
             Set-Service -Name $t.Svc -StartupType Disabled -ErrorAction Stop
             Stop-Service -Name $t.Svc -ErrorAction Stop
@@ -366,9 +379,9 @@ function Invoke-Tweak($t, [bool]$enable) {
             Restore-SvcStart $t.Svc
         }
     } elseif ($t.Tasks) {
-        foreach ($task in (Get-ExistingTasks $t.Tasks)) {
-            if ($enable) { Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
-            else { Enable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
+        foreach ($task in $before.Tasks) {
+            if ($enable) { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop | Out-Null }
+            else { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop | Out-Null }
         }
     } else {
         if ($enable) { & (Get-TweakBlock $t.On) } else { & (Get-TweakBlock $t.Off) }
@@ -1101,16 +1114,8 @@ $script:Themes = @{
     }
 }
 # тема при запуске: сохранённая в настройках, иначе тёмная
-$script:ThemeName = 'dark'
-try {
-    $sf0 = Join-Path $script:LogDir 'settings.txt'
-    if (Test-Path -LiteralPath $sf0) {
-        foreach ($l0 in (Get-Content -LiteralPath $sf0)) {
-            $kv0 = $l0 -split '=', 2
-            if ($kv0.Count -eq 2 -and $kv0[0].Trim() -eq 'theme' -and $script:Themes.ContainsKey($kv0[1].Trim())) { $script:ThemeName = $kv0[1].Trim() }
-        }
-    }
-} catch {}
+$script:ThemeName = Get-Setting 'theme' 'dark'
+if (-not $script:Themes.ContainsKey($script:ThemeName)) { $script:ThemeName = 'dark' }
 $script:Pal = @{}
 foreach ($k in $script:Themes[$script:ThemeName].Keys) { $script:Pal[$k] = $script:Themes[$script:ThemeName][$k] }
 
@@ -2139,8 +2144,8 @@ $btnUndo.Add_Click({
     } -OnDone { Refresh-Tweaks; Show-Msg '⟦RollbackComplete⟧' }
 })
 $btnReload = New-Btn '⟦Refresh⟧' 90
-$barT.AutoScroll = $true
-$barT.Height = 64
+$barT.WrapContents = $true
+$barT.Height = 94
 $barT.Controls.AddRange(@($btnApply, $btnP1, $btnP2, $btnP3, $btnNone, $btnReload, $btnUndo))
 $tabOpt.Controls.Add($lvT)
 $tabOpt.Controls.Add($barT)
@@ -2153,15 +2158,39 @@ function Select-Profile([int]$level) {
     }
 }
 
-function Restart-Explorer {
-    Write-Log '⟦RestartingFileExplorer⟧'
-    Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq ([Diagnostics.Process]::GetCurrentProcess().SessionId) | Stop-Process -ErrorAction Stop
-    # Windows сама перезапускает оболочку от имени пользователя, ждём до 5 секунд
-    for ($i = 0; $i -lt 25; $i++) {
-        Start-Sleep -Milliseconds 200
-        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { return }
+function Restart-Explorer([switch]$ClearIconCache) {
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $explorerPath = Join-Path $env:windir 'explorer.exe'
+    function Get-SessionExplorer {
+        Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId -and $_.Path -eq $explorerPath }
     }
-    Start-Process -FilePath 'explorer.exe'
+    Write-Log '⟦RestartingFileExplorer⟧'
+    try {
+        try {
+            Get-SessionExplorer | Stop-Process -ErrorAction Stop
+            if ($ClearIconCache) {
+                $count = 0
+                $dir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\Windows\Explorer'
+                if (Test-LinkPath $dir) { throw '⟦ProtectedOrMissing⟧' }
+                foreach ($file in (Get-ChildItem -LiteralPath $dir -File -Force -ErrorAction Stop)) {
+                    if ($file.Name -notmatch '^(iconcache|thumbcache)_[a-z0-9_]+\.db$' -or
+                        ($file.Attributes -band ([IO.FileAttributes]::System -bor [IO.FileAttributes]::ReparsePoint))) { continue }
+                    try { Remove-Item -LiteralPath $file.FullName -ErrorAction Stop; $count++ }
+                    catch { Write-Log $_.Exception.Message }
+                }
+                Write-Log ('⟦CacheFilesDeleted⟧' + $count)
+            }
+        } finally {
+            # Give Windows time to restart the shell in this user's session.
+            for ($i = 0; $i -lt 25 -and -not (Get-SessionExplorer); $i++) { Start-Sleep -Milliseconds 200 }
+            if (-not (Get-SessionExplorer)) {
+                Start-Process -FilePath $explorerPath -ErrorAction Stop
+                for ($i = 0; $i -lt 25 -and -not (Get-SessionExplorer); $i++) { Start-Sleep -Milliseconds 200 }
+            }
+        }
+        if (-not (Get-SessionExplorer)) { throw '⟦VerifyFailed⟧explorer.exe' }
+        Write-Log '⟦FileExplorerRestarted⟧'
+    } catch { Write-Log $_.Exception.Message; Show-Msg $_.Exception.Message 'Error' }
 }
 $btnApply.Add_Click({ Apply-Tweaks })
 $btnP1.Add_Click({ Select-Profile 1 })
@@ -2394,23 +2423,10 @@ Add-MaintHeader '⟦FileExplorerAndDesktop⟧'
 Add-MaintButton '⟦RestartFileExplorer⟧' '⟦UseIfTheTaskbarOrShell⟧' {
     if (-not (Ask-Yes '⟦RestartShellConfirm⟧')) { return }
     Restart-Explorer
-    Write-Log '⟦FileExplorerRestarted⟧'
 }
 Add-MaintButton '⟦ResetIconAndThumbnailCaches⟧' '⟦RebuildsDamagedIconsAndRestartsFile⟧' {
     if (-not (Ask-Yes '⟦RestartShellConfirm⟧')) { return }
-    Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq ([Diagnostics.Process]::GetCurrentProcess().SessionId) | Stop-Process -ErrorAction Stop
-    $cnt = 0
-    $dir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer'
-    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter '*cache_*.db' -Force -ErrorAction SilentlyContinue)) {
-        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $cnt++ } catch { Write-Log $_.Exception.Message }
-    }
-    # оболочку Windows перезапускает сама (от имени пользователя), ждём до 5 секунд
-    for ($i = 0; $i -lt 25; $i++) {
-        Start-Sleep -Milliseconds 200
-        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { break }
-    }
-    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process -FilePath 'explorer.exe' }
-    Write-Log ('⟦CacheFilesDeleted⟧' + $cnt + '⟦FileExplorerRestarted337⟧')
+    Restart-Explorer -ClearIconCache
 }
 Add-MaintButton '⟦ResetMicrosoftStoreCache⟧' '⟦UseIfTheStoreWillNot⟧' {
     Start-Tool '⟦ResetStoreCacheOpensMicrosoftStore⟧' 'wsreset.exe'
@@ -2444,7 +2460,7 @@ Add-MaintButton '⟦ResetWinsockAndTcpIp⟧' '⟦UseToTroubleshootNetworkingRequ
             $ok = $true
             foreach ($cmd in @(@('winsock', 'reset'), @('int', 'ip', 'reset'))) {
                 $o = ''
-                try { $o = (& netsh.exe @cmd 2>&1 | Out-String).Trim() } catch { $o = $_.Exception.Message }
+                try { $o = (& netsh.exe @cmd 2>&1 | Out-String).Trim() } catch { $ok = $false; $o = $_.Exception.Message }
                 if ($LASTEXITCODE -ne 0) { $ok = $false }
                 foreach ($ln in ($o -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
             }
@@ -2999,7 +3015,11 @@ function Start-QuickOptimize {
     Go-Page '⟦SystemSettings⟧'
     if ($lvT.Items.Count -eq 0) { Show-Msg '⟦PleaseWaitWhileWinoptimizerChecksThe⟧'; return }
     Select-Profile 1
-    Apply-Tweaks
+    $changes = @()
+    foreach ($t in $script:Tweaks) {
+        if ($t.Level -eq 1 -and -not $script:origState[$t.Id]) { $changes += , @($t, $true) }
+    }
+    Invoke-ApplyChanges $changes
 }
 $btnHero.Add_Click({ Start-QuickOptimize })
 $btnSmart.Add_Click({ Go-Page '⟦PcAnalysis⟧'; Start-Analysis })
@@ -3718,6 +3738,7 @@ function Invoke-LargeSearch {
     $root = $txtLf.Text.Trim()
     if (Test-Protected $root) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
     $lvL.Items.Clear()
+    $lblLfStat.Text = ''
     Write-Log ('⟦LargeFileSearch⟧' + $root)
     Start-Bg -Title '⟦SearchingForLargeFiles⟧' -Data @{ Root = $root; Min = [long]($nudLf.Value * 1MB) } -Work {
         param($Req)
@@ -3745,31 +3766,14 @@ function Remove-LargeSelected {
     $sel = @($sel | Where-Object { -not (Test-Protected $_.Tag.Path) })
     if ($bad.Count -gt 0) { Write-Log ('⟦ProtectedFilesSkipped⟧' + $bad.Count) }
     if ($sel.Count -eq 0) { return }
-    $sum = [long]0
-    foreach ($it in $sel) { $sum += [long]$it.Tag.Length }
-    if (-not (Ask-Yes ('⟦SendFilesToTheRecycleBin⟧' + $sel.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
-    $paths = @()
-    foreach ($it in $sel) { $paths += $it.Tag }
-    Start-Bg -Title '⟦MovingFilesToTheRecycleBin⟧' -Data @{ Paths = $paths } -Work {
-        param($Req)
-        $done = @()
-        foreach ($p in $Req.Paths) {
-            if ($Sync.Cancel) { break }
-            $Sync.Progress = '⟦Recycling⟧' + $p.Path
-            try { Send-ToRecycle $p; $done += $p.Path } catch { Write-Log ('⟦CouldNotRecycle⟧' + $p.Path + ': ' + $_.Exception.GetBaseException().Message) }
-        }
-        $Sync.Result = $done
-    } -OnDone {
-        $done = @($script:Sync.Result | Where-Object { $null -ne $_ })
-        foreach ($it in @($lvL.Items)) { if ($done -contains $it.Tag.Path) { $lvL.Items.Remove($it) } }
-        Write-Log ('⟦FilesRecycled⟧' + $done.Count)
-    }
+    Start-Recycle $sel $false
 }
 
 function Invoke-DupSearch {
     $root = $txtDup.Text.Trim()
     if (Test-Protected $root) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
     $lvD.Items.Clear(); $lvD.Groups.Clear()
+    $lblDupStat.Text = ''
     Write-Log ('⟦DuplicateSearch⟧' + $root)
     Start-Bg -Title '⟦SearchingForDuplicates⟧' -Data @{ Root = $root; Min = [long]($nudDup.Value * 1MB) } -Work {
         param($Req)
@@ -3825,24 +3829,60 @@ function Remove-DupSelected {
     }
     if ($skipped -gt 0) { Write-Log ('⟦GroupsSkippedBecauseEveryCopyWas⟧' + $skipped + '⟦KeepAtLeastOneCopy⟧') }
     if ($todo.Count -eq 0) { Show-Msg '⟦NothingToRemoveLeaveAtLeast⟧'; return }
+    Start-Recycle $todo $true
+}
+
+function Start-Recycle($selection, [bool]$duplicates) {
     $sum = [long]0
-    foreach ($it in $todo) { $sum += [long]$it.Tag.Length }
-    if (-not (Ask-Yes ('⟦SendFilesToTheRecycleBin⟧' + $todo.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
-    $paths = @()
-    foreach ($it in $todo) { $paths += $it.Tag }
-    Start-Bg -Title '⟦MovingFilesToTheRecycleBin⟧' -Data @{ Paths = $paths } -Work {
+    $rows = foreach ($item in $selection) {
+        $sum += [long]$item.Tag.Length
+        $item.Tag
+    }
+    if (-not (Ask-Yes ('⟦SendFilesToTheRecycleBin⟧' + $selection.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
+    Start-Bg -Title '⟦MovingFilesToTheRecycleBin⟧' -Data @{ Rows = @($rows); Duplicates = $duplicates } -Work {
         param($Req)
-        $done = @()
-        foreach ($p in $Req.Paths) {
+        $done = @{}
+        $failed = 0
+        foreach ($row in $Req.Rows) {
             if ($Sync.Cancel) { break }
-            $Sync.Progress = '⟦Recycling⟧' + $p.Path
-            try { Send-ToRecycle $p; $done += $p.Path } catch { Write-Log ('⟦CouldNotRecycle⟧' + $p.Path + ': ' + $_.Exception.GetBaseException().Message) }
+            $Sync.Progress = '⟦Recycling⟧' + $row.Path
+            try {
+                Send-ToRecycle $row
+                $done[$row.Path] = $true
+            } catch {
+                $failed++
+                Write-Log ('⟦CouldNotRecycle⟧' + $row.Path + ': ' + $_.Exception.GetBaseException().Message)
+            }
         }
-        $Sync.Result = $done
+        $Sync.Result = @{ Done = $done; Failed = $failed; Duplicates = $Req.Duplicates }
     } -OnDone {
-        $done = @($script:Sync.Result | Where-Object { $null -ne $_ })
-        foreach ($it in @($lvD.Items)) { if ($done -contains $it.Tag.Path) { $lvD.Items.Remove($it) } }
-        Write-Log ('⟦DuplicateFilesRecycled⟧' + $done.Count)
+        $result = $script:Sync.Result
+        $list = if ($result.Duplicates) { $lvD } else { $lvL }
+        $list.BeginUpdate()
+        try {
+            foreach ($item in @($list.Items)) {
+                if ($result.Done.ContainsKey($item.Tag.Path)) { $list.Items.Remove($item) }
+            }
+            if ($result.Duplicates) {
+                $remaining = [long]0
+                $number = 0
+                foreach ($group in @($lvD.Groups)) {
+                    if ($group.Items.Count -lt 2) {
+                        if ($group.Items.Count) { $lvD.Items.Remove($group.Items[0]) }
+                        $lvD.Groups.Remove($group)
+                        continue
+                    }
+                    $number++
+                    $group.Items[0].Tag.Keep = $true
+                    $size = $group.Items[0].Tag.Length
+                    $remaining += $size * ($group.Items.Count - 1)
+                    $group.Header = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $number, $group.Items.Count, (Format-Size $size)
+                }
+                $lblDupStat.Text = '⟦DuplicateGroups⟧' + $number + '⟦Reclaimable⟧' + (Format-Size $remaining)
+            } else { $lblLfStat.Text = '⟦FilesShown⟧' + $lvL.Items.Count }
+        } finally { $list.EndUpdate() }
+        Write-Log ('⟦FilesRecycled⟧' + $result.Done.Count)
+        if ($result.Failed) { Show-Msg ('⟦SkippedFiles⟧' + $result.Failed) 'Warning' }
     }
 }
 
@@ -3891,18 +3931,6 @@ function Start-RestorePointBg([string]$desc) {
 # ==========================================================================
 #  ТЕМЫ ОФОРМЛЕНИЯ (светлая / тёмная) и настройки программы
 # ==========================================================================
-$script:SettingsFile = Join-Path $script:LogDir 'settings.txt'
-function Get-Setting([string]$key, [string]$default = '') {
-    try {
-        if (Test-Path -LiteralPath $script:SettingsFile) {
-            foreach ($l in (Get-Content -LiteralPath $script:SettingsFile)) {
-                $p = $l -split '=', 2
-                if ($p.Count -eq 2 -and $p[0].Trim() -eq $key) { return $p[1].Trim() }
-            }
-        }
-    } catch {}
-    return $default
-}
 function Set-Setting([string]$key, [string]$value) {
     try {
         $lines = @()
@@ -4271,7 +4299,7 @@ function Get-Recommendations($hw, $mon) {
         $hdd = ($hw.DiskKind -eq 'HDD')
         $ssd = ($hw.DiskKind -eq 'SSD' -or $hw.DiskKind -eq 'NVMe SSD')
     }
-    $win11Only = @('widgets', 'copilot', 'endtask', 'recall', 'recallblock', 'clicktodo', 'taskleft', 'ctxmenu', 'recommended', 'navhome', 'navgallery')
+    $win11Only = @('widgets', 'copilot', 'endtask', 'recall', 'clicktodo', 'taskleft', 'ctxmenu', 'recommended', 'navhome', 'navgallery')
     # основа: безопасный профиль
     foreach ($t in $script:Tweaks) {
         if ([int]$t.Level -eq 1) {
@@ -4805,8 +4833,6 @@ $m0 = @{}
 $m0[[int][System.Drawing.SystemColors]::ControlText.ToArgb()] = $script:Pal.Text
 Convert-Tree $form $m0
 
-$savedLanguage = Get-Setting 'language' 'ru'
-if ($savedLanguage -in 'ru','en') { $script:UiOptions.Language = $savedLanguage }
 $languageBox.SelectedIndex = @('ru','en').IndexOf($script:UiOptions.Language)
 $languageBox.Add_SelectionChangeCommitted({ Set-UiLanguage (@('ru','en')[$languageBox.SelectedIndex]) })
 Update-LocalizedControls $form -Initialize
@@ -4831,6 +4857,11 @@ $form.Add_Shown({
             if (-not $script:Bg.Handle.AsyncWaitHandle.WaitOne(30000)) { throw 'Tweak inspection timed out' }
             Complete-Bg
             if ($lvT.Items.Count -ne $script:Tweaks.Count) { throw 'Tweak inventory failed' }
+            if ($script:UiOptions.Language -ne 'ru') { throw 'Default language must be Russian' }
+            foreach ($tweak in $script:Tweaks) {
+                if (-not $tweak.Desc -or -not $tweak.Risk) { throw ('Missing description or risk: ' + $tweak.Id) }
+                if ($tweak.Level -gt 0 -and ($tweak.Risk -ne '⟦Low⟧' -or $tweak.Svc)) { throw ('Unsafe profile: ' + $tweak.Id) }
+            }
             $firstRow = $lvT.Items[0]
             $firstRow.Checked = $true
             $typedPath = $txtLf.Text

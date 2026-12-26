@@ -120,7 +120,7 @@ function Restore-TweakSnapshot($t, $state) {
             if ($task.Enabled) { Enable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
             else { Disable-ScheduledTask -TaskPath $task.Path -TaskName $task.Name | Out-Null }
             $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name
-            if (($read.State -ne 'Disabled') -ne $task.Enabled) { throw "⟦VerifyFailed⟧$($task.Name)" }
+            if (-not $read -or ($read.State -ne 'Disabled') -ne $task.Enabled) { throw "⟦VerifyFailed⟧$($task.Name)" }
         }
     } else {
         switch ($t.Id) {
@@ -184,7 +184,7 @@ function Assert-TweakCompatible($change) {
     }
 }
 
-function Assert-TweakTarget($t,[bool]$enabled) {
+function Assert-TweakTarget($t,[bool]$enabled,$before) {
     if ($t.Items) {
         foreach ($i in $t.Items) {
             $expected = if ($enabled) { $i[2] } else { $i[3] }
@@ -196,8 +196,10 @@ function Assert-TweakTarget($t,[bool]$enabled) {
             }
         }
     } elseif ($t.Tasks) {
-        $state = Get-TweakSnapshot $t
-        foreach ($task in $state.Tasks) { if ($task.Enabled -eq $enabled) { throw ('⟦VerifyFailed⟧' + $task.Name) } }
+        foreach ($task in $before.Tasks) {
+            $read = Get-ScheduledTask -TaskPath $task.Path -TaskName $task.Name -ErrorAction Stop
+            if (-not $read -or ($read.State -ne 'Disabled') -eq $enabled) { throw ('⟦VerifyFailed⟧' + $task.Name) }
+        }
     } elseif ((Test-Tweak $t -Strict) -ne $enabled) { throw ('⟦VerifyFailed⟧' + $t.Id) }
     if ($t.Svc -and $enabled -and (Get-Service $t.Svc).Status -ne 'Stopped') { throw ('⟦VerifyFailed⟧' + $t.Svc) }
 }
@@ -216,15 +218,20 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
             Restore-TweakSnapshot $t $entry.Before
             if ($entry.Baseline) { $journal.Baseline[$t.Id] = $entry.Baseline } else { $journal.Baseline.Remove($t.Id) }
             $journal.Last = @($journal.Last | Select-Object -First $i)
+            $journal.Pending = $journal.Last.Count -gt 0
             Save-TweakJournal $journal
             Write-Log ('⟦Restored⟧' + $t.Name)
         }
-        $journal.Pending = $false
-        Save-TweakJournal $journal
         return
     }
     if ($journal.Pending) { throw '⟦UndoPending⟧' }
-    foreach ($change in $changes) { Assert-TweakCompatible $change }
+    foreach ($change in $changes) {
+        Assert-TweakCompatible $change
+        if ($change.T.Svc -and -not $change.Enable -and -not $journal.Baseline[$change.T.Id] -and
+            (Get-SvcBackup $change.T.Svc) -notmatch '^[234]\|[01]$') {
+            throw ('⟦TheOriginalServiceStartupTypeIs⟧' + ' ' + $change.T.Svc)
+        }
+    }
     $ids = @($changes | ForEach-Object { $_.T.Id })
     if ($ids -contains 'hiber' -and $ids -contains 'faststart') { throw '⟦Conflict⟧ Fast Startup / Hibernate' }
     # Switch power plans before applying plan-specific AC preferences.
@@ -245,8 +252,8 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
         try {
             if (-not $c.Enable -and $old) { Restore-TweakSnapshot $t $old }
             else {
-                Invoke-Tweak $t $c.Enable
-                Assert-TweakTarget $t $c.Enable
+                Invoke-Tweak $t $c.Enable $before
+                Assert-TweakTarget $t $c.Enable $before
             }
             if ($c.Enable) { if (-not $old) { $journal.Baseline[$t.Id] = $before } } else { $journal.Baseline.Remove($t.Id) }
             $journal.Pending = $false
