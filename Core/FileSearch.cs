@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Collections;
 using System.Collections.Generic;
@@ -54,7 +54,7 @@ namespace WinOptimizer {
         }
         static readonly HashSet<string> Excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "$Recycle.Bin", "System Volume Information", "WindowsApps", "Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS",
-            "Recovery", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "Boot", "EFI"
+            "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Recovery", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "Boot", "EFI"
         };
         static bool LocalPath(string p) {
             if (String.IsNullOrEmpty(p) || p.Length < 3 || !Char.IsLetter(p[0]) || p[1] != ':' || p[2] != '\\') return false;
@@ -195,6 +195,54 @@ namespace WinOptimizer {
         }
     }
 
+    // The shell can downgrade a recycle request if a volume is offline or the file is too large.
+    // Reject a permanent delete before the shell executes it.
+    [ComVisible(true), Guid("04b0f1a7-9490-44bc-96e1-4296a31252e2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IRecycleProgress {
+        void StartOperations();
+        void FinishOperations(int result);
+        void PreRenameItem(uint flags, IntPtr item, IntPtr name);
+        void PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr created);
+        void PreMoveItem(uint flags, IntPtr item, IntPtr destination, IntPtr name);
+        void PostMoveItem(uint flags, IntPtr item, IntPtr destination, IntPtr name, int result, IntPtr created);
+        void PreCopyItem(uint flags, IntPtr item, IntPtr destination, IntPtr name);
+        void PostCopyItem(uint flags, IntPtr item, IntPtr destination, IntPtr name, int result, IntPtr created);
+        void PreDeleteItem(uint flags, IntPtr item);
+        void PostDeleteItem(uint flags, IntPtr item, int result, IntPtr created);
+        void PreNewItem(uint flags, IntPtr destination, IntPtr name);
+        void PostNewItem(uint flags, IntPtr destination, IntPtr name, IntPtr template, uint attributes, int result, IntPtr created);
+        void UpdateProgress(uint total, uint completed);
+        void ResetTimer();
+        void PauseTimer();
+        void ResumeTimer();
+    }
+
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public sealed class RecycleProgress : IRecycleProgress {
+        public bool Completed { get; private set; }
+        public void PreDeleteItem(uint flags, IntPtr item) {
+            const uint recycle = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
+            if ((flags & recycle) == 0) throw new COMException("⟦RecycleUnavailable⟧", unchecked((int)0x80004004));
+        }
+        public void PostDeleteItem(uint flags, IntPtr item, int result, IntPtr created) {
+            Completed = result >= 0 && created != IntPtr.Zero;
+        }
+        public void StartOperations() {}
+        public void FinishOperations(int result) {}
+        public void PreRenameItem(uint flags, IntPtr item, IntPtr name) {}
+        public void PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr created) {}
+        public void PreMoveItem(uint flags, IntPtr item, IntPtr destination, IntPtr name) {}
+        public void PostMoveItem(uint flags, IntPtr item, IntPtr destination, IntPtr name, int result, IntPtr created) {}
+        public void PreCopyItem(uint flags, IntPtr item, IntPtr destination, IntPtr name) {}
+        public void PostCopyItem(uint flags, IntPtr item, IntPtr destination, IntPtr name, int result, IntPtr created) {}
+        public void PreNewItem(uint flags, IntPtr destination, IntPtr name) {}
+        public void PostNewItem(uint flags, IntPtr destination, IntPtr name, IntPtr template, uint attributes, int result, IntPtr created) {}
+        public void UpdateProgress(uint total, uint completed) {}
+        public void ResetTimer() {}
+        public void PauseTimer() {}
+        public void ResumeTimer() {}
+    }
+
     internal static class RecycleBin {
         // IFileOperation slots precede DeleteItem in the order defined by shobjidl_core.h.
         [ComImport,Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -207,7 +255,7 @@ namespace WinOptimizer {
             void RenameItem(IntPtr item,IntPtr name,IntPtr sink); void RenameItems(IntPtr items,IntPtr name);
             void MoveItem(IntPtr item,IntPtr dest,IntPtr name,IntPtr sink); void MoveItems(IntPtr items,IntPtr dest);
             void CopyItem(IntPtr item,IntPtr dest,IntPtr name,IntPtr sink); void CopyItems(IntPtr items,IntPtr dest);
-            void DeleteItem(IntPtr item,IntPtr sink); void DeleteItems(IntPtr items);
+            void DeleteItem(IntPtr item,[MarshalAs(UnmanagedType.Interface)] IRecycleProgress sink); void DeleteItems(IntPtr items);
             void NewItem(IntPtr dest,uint attrs,IntPtr name,IntPtr template,IntPtr sink);
             void PerformOperations(); void GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool aborted);
         }
@@ -220,11 +268,12 @@ namespace WinOptimizer {
                 var iid=new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
                 SHCreateItemFromParsingName(path,IntPtr.Zero,ref iid,out item);
                 // RECYCLEONDELETE | EARLYFAILURE | NOERRORUI | SILENT | NO_CONNECTED_ELEMENTS.
-                operation.SetOperationFlags(0x00182404);
-                operation.DeleteItem(item,IntPtr.Zero);
+                var guard = new RecycleProgress();
+                operation.SetOperationFlags(0x00182444); // includes FOF_ALLOWUNDO
+                operation.DeleteItem(item,guard);
                 operation.PerformOperations();
                 bool aborted; operation.GetAnyOperationsAborted(out aborted);
-                if (aborted || File.Exists(path)) throw new IOException("⟦RecycleUnavailable⟧");
+                if (aborted || !guard.Completed || File.Exists(path)) throw new IOException("⟦RecycleUnavailable⟧");
             } finally {
                 if (item!=IntPtr.Zero) Marshal.Release(item);
                 Marshal.FinalReleaseComObject(operation);
