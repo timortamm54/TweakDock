@@ -1,0 +1,71 @@
+LAB 2026-12-26T15:37:23 Starting user registry check
+LAB 2026-12-26T15:37:31 Microsoft Windows 10 Enterprise LTSC Evaluation 10.0.19044 PowerShell 5.1.19041.1237
+LAB 2026-12-26T15:37:32 EXE SHA256 993FA1E320F3AD39CF544F9EAB084727A140D9B758185FE41720D3E9F364AE95
+LAB 2026-12-26T15:38:17 PASS Standalone EXE exit=17
+LAB 2026-12-26T15:38:55 Running: Taskmgr=5400, notepad=724, WinOptimizer=4332
+LAB 2026-12-26T15:39:10 PASS Baseline Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:39:13 PASS ProgramData sound files
+LAB 2026-12-26T15:39:17 PASS Spooler protected
+LAB 2026-12-26T15:39:20 PASS WSearch protected
+LAB 2026-12-26T15:39:21 PASS LanmanServer protected
+LAB 2026-12-26T15:39:23 Applying Explorer fileext launchto menudelay taskview searchbox
+LAB 2026-12-26T15:39:36 PASS Explorer applied Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:39:40 PASS Explorer restored 5 settings
+LAB 2026-12-26T15:39:43 PASS Explorer undone Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:39:59 PASS Final Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:40:03 EVENT 1001 Fault bucket , type 0 Event Name: ServiceHang
+LAB 2026-12-26T15:40:04 EVENT 1001 Fault bucket , type 0 Event Name: ServiceHang
+LAB 2026-12-26T15:40:04 EVENT 1001 Fault bucket , type 0 Event Name: ServiceHang
+LAB 2026-12-26T15:40:05 EVENT 1001 Fault bucket , type 0 Event Name: ServiceHang
+LAB 2026-12-26T15:40:06 FAILED: Guest assertion failed: No Application Error, Hang, WER or .NET crash events at Assert-Guest, F:\Tests\Test-Guest.ps1: line 27
+LAB 2026-12-26T15:41:26 HISTORY 2026-12-26T15:39:40 #81 1001 Application Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202 P4: 20 P5: 3
+LAB 2026-12-26T15:41:27 HISTORY 2026-12-26T15:38:47 #80 1001 Application Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202 P4: 20 P5: 3
+LAB 2026-12-26T15:41:27 HISTORY 2026-12-26T19:38:09 #8 1001 Application Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202 P4: 20 P5: 3
+LAB 2026-12-26T15:41:27 HISTORY 2026-12-26T19:38:06 #7 1001 Application Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202 P4: 20 P5: 3
+LAB 2026-12-26T15:41:28 HISTORY 2026-12-26T19:40:50 #98 7023 System The Network List Service service terminated with the following error:  The device is not ready.
+LAB 2026-12-26T15:41:28 HISTORY 2026-12-26T19:38:48 #94 7023 System The Network List Service service terminated with the following error:  The device is not ready.
+LAB 2026-12-26T15:41:29 HISTORY 2026-12-26T19:38:46 #93 7023 System The Network Connection Broker service terminated with the following error:  A device attached to the system is not functioning.
+LAB 2026-12-26T15:41:29 HISTORY 2026-12-26T19:38:06 #89 7001 System The Connected Devices Platform Service service depends on the Network Connection Broker service which failed to start because of the following error:  After starting, the service hung in a start-pending state.
+LAB 2026-12-26T15:41:29 HISTORY 2026-12-26T19:38:05 #87 7022 System The Network Connection Broker service hung on starting.
+LAB 2026-12-26T15:41:30 HISTORY 2026-12-26T19:37:47 #86 7030 System The Printer Extensions and Notifications service is marked as an interactive service.  However, the system is configured to not allow interactive services.  This service may not function properly.
+LAB 2026-12-26T15:41:30 HISTORY 2026-12-26T19:36:45 #82 7023 System The Network List Service service terminated with the following error:  The device is not ready.
+LAB 2026-12-26T15:41:30 HISTORY 2026-12-26T19:34:33 #38 7023 System The netprofm service terminated with the following error:  The device is not ready.
+LAB 2026-12-26T15:41:31 Starting user registry check
+LAB 2026-12-26T15:41:35 Microsoft Windows 10 Enterprise LTSC Evaluation 10.0.19044 PowerShell 5.1.19041.1237
+LAB 2026-12-26T15:41:35 EXE SHA256 993FA1E320F3AD39CF544F9EAB084727A140D9B758185FE41720D3E9F364AE95
+LAB 2026-12-26T15:42:06 PASS Standalone EXE exit=17
+LAB 2026-12-26T15:42:38 Running: Taskmgr=5400, notepad=724, WinOptimizer=1756
+LAB 2026-12-26T15:42:43 PASS Baseline Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:42:46 PASS ProgramData sound files
+LAB 2026-12-26T15:42:48 PASS Spooler protected
+LAB 2026-12-26T15:42:50 PASS WSearch protected
+LAB 2026-12-26T15:42:52 PASS LanmanServer protected
+LAB 2026-12-26T15:42:54 Applying Explorer fileext launchto menudelay taskview searchbox
+LAB 2026-12-26T15:43:04 PASS Explorer applied Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:43:08 PASS Explorer restored 5 settings
+LAB 2026-12-26T15:43:11 PASS Explorer undone Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:43:27 PASS Final Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:43:27 EVENT 2026-12-26T19:38:09 #8 Windows Error Reporting 1001 Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202
+LAB 2026-12-26T15:43:28 EVENT 2026-12-26T19:38:06 #7 Windows Error Reporting 1001 Fault bucket , type 0 Event Name: ServiceHang Response: Not available Cab Id: 0 Problem signature: P1: NcbService P2: ncbservice.dll P3: 10.0.19041.1202
+LAB 2026-12-26T15:43:29 FAILED: Guest assertion failed: No Application Error, Hang, WER or .NET crash events at Assert-Guest, F:\Tests\Test-Guest.ps1: line 27
+LAB 2026-12-26T15:44:09 Idle without WinOptimizer baseline #81
+LAB 2026-12-26T15:45:25 Idle without WinOptimizer end #81
+LAB 2026-12-26T15:45:25 Starting user registry check
+LAB 2026-12-26T15:45:29 Application log baseline #81
+LAB 2026-12-26T15:45:30 Microsoft Windows 10 Enterprise LTSC Evaluation 10.0.19044 PowerShell 5.1.19041.1237
+LAB 2026-12-26T15:45:30 EXE SHA256 993FA1E320F3AD39CF544F9EAB084727A140D9B758185FE41720D3E9F364AE95
+LAB 2026-12-26T15:46:00 PASS Standalone EXE exit=17
+LAB 2026-12-26T15:46:33 Running: Taskmgr=5400, notepad=724, WinOptimizer=4276
+LAB 2026-12-26T15:46:43 PASS Baseline Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:46:44 PASS ProgramData sound files
+LAB 2026-12-26T15:46:47 PASS Spooler protected
+LAB 2026-12-26T15:46:48 PASS WSearch protected
+LAB 2026-12-26T15:46:51 PASS LanmanServer protected
+LAB 2026-12-26T15:46:55 Applying Explorer fileext launchto menudelay taskview searchbox
+LAB 2026-12-26T15:47:05 PASS Explorer applied Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:47:10 PASS Explorer restored 5 settings
+LAB 2026-12-26T15:47:14 PASS Explorer undone Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:47:30 PASS Final Explorer=3492, taskbar, folder, applications
+LAB 2026-12-26T15:47:31 Application log end #82
+LAB 2026-12-26T15:47:32 PASS No Application Error, Hang, WER or .NET crash events
+LAB 2026-12-26T15:47:33 Completed

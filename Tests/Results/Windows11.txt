@@ -1,0 +1,25 @@
+LAB 2026-12-26T15:32:34 Starting user registry check
+LAB 2026-12-26T15:32:40 Microsoft Windows 11 Enterprise Evaluation 10.0.26300 PowerShell 5.1.26100.9444
+LAB 2026-12-26T15:32:41 EXE SHA256 993FA1E320F3AD39CF544F9EAB084727A140D9B758185FE41720D3E9F364AE95
+LAB 2026-12-26T15:33:17 PASS Standalone EXE exit=17
+LAB 2026-12-26T15:33:57 Running: Taskmgr=388, Notepad=4856, WinOptimizer=8256
+LAB 2026-12-26T15:33:57 PASS Baseline Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:33:58 PASS ProgramData sound files
+LAB 2026-12-26T15:33:58 PASS Spooler protected
+LAB 2026-12-26T15:33:58 PASS WSearch protected
+LAB 2026-12-26T15:33:59 PASS LanmanServer protected
+LAB 2026-12-26T15:33:59 Applying Explorer fileext launchto menudelay taskview searchbox
+LAB 2026-12-26T15:34:05 PASS Explorer applied Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:07 PASS Explorer restored 5 settings
+LAB 2026-12-26T15:34:10 PASS Explorer undone Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:11 Applying Windows11 taskleft compact endtask
+LAB 2026-12-26T15:34:17 PASS Windows11 applied Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:18 PASS Windows11 restored 3 settings
+LAB 2026-12-26T15:34:22 PASS Windows11 undone Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:22 Applying ContextMenu ctxmenu
+LAB 2026-12-26T15:34:28 PASS ContextMenu applied Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:29 PASS ContextMenu restored 1 settings
+LAB 2026-12-26T15:34:33 PASS ContextMenu undone Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:48 PASS Final Explorer=3552, taskbar, folder, applications
+LAB 2026-12-26T15:34:50 PASS No Application Error, Hang, WER or .NET crash events
+LAB 2026-12-26T15:34:51 Completed
