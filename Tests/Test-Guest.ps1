@@ -17,7 +17,13 @@ $script:LogDir = $runFolder
 $script:SvcBackup = Join-Path $runFolder 'services-backup.txt'
 $script:Sync = [hashtable]::Synchronized(@{Cancel=$false;Progress=''})
 $script:LogQ = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
-$start = Get-Date
+# Guest clock corrections can put installation events hours in the future.
+# Scope by record ID and fail if the starting record is lost during the run.
+function Get-ApplicationCursor {
+    $record=Get-WinEvent -LogName Application -MaxEvents 1 -ErrorAction Stop
+    try { return [long]$record.RecordId } finally { $record.Dispose() }
+}
+$firstRecord=Get-ApplicationCursor
 function Report-Guest([string]$text) {
     Add-Content -LiteralPath (Join-Path $runFolder 'guest.log') -Value $text -Encoding UTF8
     if (Get-Command Write-LabStatus -CommandType Function -ErrorAction SilentlyContinue) { Write-LabStatus $text }
@@ -28,6 +34,7 @@ function Assert-Guest($result,[string]$name) {
     Report-Guest "PASS $name"
 }
 $osInfo = Get-CimInstance Win32_OperatingSystem
+Report-Guest "Application log baseline #$firstRecord"
 Report-Guest "$($osInfo.Caption) $($osInfo.Version) PowerShell $($PSVersionTable.PSVersion)"
 $exe = Join-Path $runFolder 'WinOptimizer.exe'
 Copy-Item -LiteralPath (Join-Path $project 'WinOptimizer.exe') -Destination $exe
@@ -215,14 +222,17 @@ try {
     }
     Start-Sleep 15
     Test-GuestHealth 'Final'
-    # Do not silently pass if the event log is inaccessible.
-    $events=@()
-    try {
-        $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$start;Id=1000,1001,1002,1026} -ErrorAction Stop |
-            Where-Object { $_.ProviderName -in 'Application Error','Windows Error Reporting','Application Hang','.NET Runtime' })
-    } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    $lastRecord=Get-ApplicationCursor
+    Report-Guest "Application log end #$lastRecord"
+    # Include the baseline itself so a successful read never requires an empty query.
+    $window=@(Get-WinEvent -LogName Application -FilterXPath "*[System[(EventRecordID >= $firstRecord) and (EventRecordID <= $lastRecord)]]" -ErrorAction Stop)
+    if ($window[-1].RecordId -ne $firstRecord -or $window[0].RecordId -ne $lastRecord) {
+        throw 'Application log changed or rolled over during the test'
     }
+    $events=@($window | Where-Object {
+        $_.RecordId -gt $firstRecord -and $_.Id -in 1000,1001,1002,1026 -and
+        $_.ProviderName -in 'Application Error','Windows Error Reporting','Application Hang','.NET Runtime'
+    })
     foreach ($event in $events) {
         $summary=($event.Message -split '\r?\n' | Where-Object { $_ } | Select-Object -First 8) -join ' '
         Report-Guest ("EVENT {0:s} #{1} {2} {3} {4}" -f $event.TimeCreated,$event.RecordId,$event.ProviderName,$event.Id,$summary)
