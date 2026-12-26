@@ -1,0 +1,2 @@
+6e1e5fc3bdfbc428fa3c6978a5250ba6c8c28c1bce37ff6f2295c0dda2d1d7ec  WinOptimizer-1.1-RC.zip
+193b46aac913a0f02336fd89e450e4c601bca1bb2bb34e0631e7af71b1a67c24  WinOptimizer-1.1-source.zip

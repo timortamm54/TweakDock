@@ -1,4 +1,29 @@
-# WinOptimizer 1.1
+# WinOptimizer 1.1 RC1
+
+**Предварительная версия для тестирования на Windows 10 и 11.** Сборка не подписана. Для проверки системных настроек используйте виртуальную машину со снимком. Откат последнего пакета не восстанавливает удалённые файлы или приложения.
+
+[Скачать ZIP с WinOptimizer.exe](https://github.com/timortamm54/WinOptimizer/raw/refs/heads/releases/1.1-rc1/dist/WinOptimizer-1.1-RC.zip) · [Скачать исходники](https://github.com/timortamm54/WinOptimizer/raw/refs/heads/releases/1.1-rc1/dist/WinOptimizer-1.1-source.zip) · [Контрольные суммы](dist/SHA256SUMS.txt)
+
+Распакуйте архив, сверьте SHA-256 и запустите WinOptimizer.exe. На главной странице можно выбрать русский или английский язык.
+
+**Результаты проверки.** Проверены запуск EXE, переключение языка и поиск файлов. В тестовых ВМ применены и отменены пять пользовательских настроек в Windows 10 и девять в Windows 11. В первом прогоне Windows 10 были сообщения о зависании NcbService. Причина не установлена. Полный набор твиков и поведение после перезагрузки ещё требуют проверки. [Отчёт и ограничения](TESTING.md) · [Изменения](CHANGELOG.md)
+
+**Обратная связь.** [Создайте issue](https://github.com/timortamm54/WinOptimizer/issues/new) с версией Windows, шагами, названием настройки, ожидаемым и фактическим результатом. Перед публикацией удалите персональные данные и локальные пути из снимков и журналов.
+
+**English.** This unsigned release candidate is for testing on Windows 10 and 11. Use a disposable VM with a snapshot. Extract the [app ZIP](https://github.com/timortamm54/WinOptimizer/raw/refs/heads/releases/1.1-rc1/dist/WinOptimizer-1.1-RC.zip), verify its SHA-256 checksum and run WinOptimizer.exe. Select English on the home page. Windows 10 reported a Network Connection Broker service hang during the first run. Its cause is still under investigation. Please [report issues](https://github.com/timortamm54/WinOptimizer/issues/new) with your Windows build and steps to reproduce.
+
+The [source commit](https://github.com/timortamm54/WinOptimizer/commit/b754cafac646c8fbabdfcee7986bc21dc65b99ad) matches the tested local source tree. Local commit IDs in the report correspond to these GitHub commits.
+
+| Local | GitHub |
+|---|---|
+| `6424dfa` | [`af24a74`](https://github.com/timortamm54/WinOptimizer/commit/af24a74aa1dec59340f38cc853094e95832804cf) |
+| `5211d8c` | [`44f776f`](https://github.com/timortamm54/WinOptimizer/commit/44f776fb8c27d98dc4b6660a38c7ab04a5af5429) |
+| `71b5483` | [`85f816b`](https://github.com/timortamm54/WinOptimizer/commit/85f816b66f099ff85e2259747e546e0c1dea75bc) |
+| `da2a11d` | [`b754caf`](https://github.com/timortamm54/WinOptimizer/commit/b754cafac646c8fbabdfcee7986bc21dc65b99ad) |
+
+---
+
+## WinOptimizer 1.1
 
 **Timortamm · Windows PowerShell 5.1 · Windows Forms · [MIT](LICENSE)**
 
