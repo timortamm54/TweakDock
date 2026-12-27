@@ -43,7 +43,8 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -Name Win -Namespace Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
 [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
-[StructLayout(LayoutKind.Sequential, Pack=1)]
+// SHQUERYRBINFO aligns both 64-bit counters on 8-byte boundaries.
+[StructLayout(LayoutKind.Sequential, Pack=8)]
 public struct BinInfo { public uint Size; public long Bytes, Items; }
 [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)]
 private static extern void SHQueryRecycleBinW(string drive, ref BinInfo info);

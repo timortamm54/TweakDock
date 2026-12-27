@@ -87,7 +87,7 @@ try {
         $errorDir = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($errorDir) {
             Get-Content (Join-Path $errorDir.FullName 'log.txt') | Where-Object {$_ -match ' QA '} | ForEach-Object {Report-Guest $_}
-            Report-Guest ((Get-Content (Join-Path $errorDir.FullName 'log.txt') -Tail 4) -join ' ') }
+            Report-Guest ((Get-Content (Join-Path $errorDir.FullName 'log.txt') -Tail 10) -join ' ') }
     }
     if ($ReleaseCheck) {
         $uiDir=Get-ChildItem $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
