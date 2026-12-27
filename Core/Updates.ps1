@@ -9,7 +9,7 @@ function Select-OptimizerRelease($releases,[string]$current) {
     $installed = Convert-ReleaseVersion $current
     if (-not $installed) { return }
     $best = $installed
-    $repo = 'https://github.com/timortamm54/WinOptimizer/releases'
+    $base = 'https://github.com/timortamm54/'
     $result = $null
     foreach ($r in $releases) {
         if ($r.draft -isnot [bool] -or $r.draft -or $r.prerelease -isnot [bool]) { continue }
@@ -18,9 +18,13 @@ function Select-OptimizerRelease($releases,[string]$current) {
         if (-not $candidate -or $candidate -le $best) { continue }
         $rc = $candidate.Revision -ne [int]::MaxValue
         if ($rc -ne $r.prerelease -or ($rc -and $installed.Revision -eq [int]::MaxValue)) { continue }
+        # The numeric releases endpoint identifies the same repository across a rename.
+        $repo=$base+'TweakDock/releases'
+        if ($r.html_url -ceq ($base+"WinOptimizer/releases/tag/$tag")) { $repo=$base+'WinOptimizer/releases' }
+        elseif ($r.html_url -and $r.html_url -cne "$repo/tag/$tag") { continue }
         $asset = $null
         foreach ($a in $r.assets) {
-            if ($a.name -cnotmatch '\AWinOptimizer(?:-v?[0-9][0-9.]*(-[rR][cC][.0-9]*)?)?(?:-x64)?\.zip\z') { continue }
+            if ($a.name -cnotmatch '\A(?:TweakDock|WinOptimizer)(?:-v?[0-9][0-9.]*(-[rR][cC][.0-9]*)?)?(?:-x64)?\.zip\z') { continue }
             if ($a.browser_download_url -cne "$repo/download/$tag/$($a.name)" -or $a.state -ne 'uploaded') { continue }
             if ($a.size -lt 4096 -or $a.size -gt 64MB -or $a.digest -cnotmatch '\Asha256:[a-f0-9]{64}\z') { continue }
             $asset=$a
@@ -38,7 +42,7 @@ function Read-ReleaseBytes([uri]$uri,[int]$limit) {
     $handler.UseCookies=$false
     if ($handler.PSObject.Properties['SslProtocols']) { $handler.SslProtocols=[Security.Authentication.SslProtocols]::Tls12 }
     $client=[Net.Http.HttpClient]::new($handler)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd('WinOptimizer/1.1')
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd('TweakDock/1.1')
     $client.MaxResponseContentBufferSize=$limit
     $timeout=[Threading.CancellationTokenSource]::new()
     $timeout.CancelAfter($(if ($uri.Host -eq 'api.github.com') {10000} else {60000}))
@@ -74,11 +78,11 @@ function Save-OptimizerArchive($asset,[byte[]]$bytes) {
             $seen=@{}
             foreach ($entry in $zip.Entries) {
                 $name=$entry.FullName
-                if ($name -cnotmatch '\A(?:WinOptimizer\.exe|(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:md|txt)|LICENSE)\z' -or $seen[$name]) { throw 'Unexpected content' }
+                if ($name -cnotmatch '\A(?:(?:TweakDock|WinOptimizer)\.exe|(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:md|txt)|LICENSE)\z' -or $seen[$name]) { throw 'Unexpected content' }
                 $seen[$name]=$true
                 $total+=$entry.Length
                 if ($total -gt 128MB) { throw 'Archive too large' }
-                if ($name -ceq 'WinOptimizer.exe') {
+                if ($name -cin 'WinOptimizer.exe','TweakDock.exe') {
                     $count++
                     $stream=$entry.Open()
                     try {
@@ -90,7 +94,7 @@ function Save-OptimizerArchive($asset,[byte[]]$bytes) {
         } finally { $zip.Dispose() }
     } finally { $memory.Dispose() }
     # Keep the archive inert. Never extract, launch or replace anything.
-    $path=Join-Path ([IO.Path]::GetTempPath()) ('WinOptimizer-'+[guid]::NewGuid().ToString('N')+'.zip')
+    $path=Join-Path ([IO.Path]::GetTempPath()) ('TweakDock-'+[guid]::NewGuid().ToString('N')+'.zip')
     $out=[IO.File]::Open($path,'CreateNew','Write','None')
     try { $out.Write($bytes,0,$bytes.Length) } finally { $out.Dispose() }
     return $path
@@ -100,7 +104,7 @@ function Invoke-UpdateRequest($current,$asset) {
         $bytes=Read-ReleaseBytes $asset.browser_download_url ([int]$asset.size)
         return Save-OptimizerArchive $asset $bytes
     }
-    $raw=Read-ReleaseBytes 'https://api.github.com/repos/timortamm54/WinOptimizer/releases?per_page=100' 4MB
+    $raw=Read-ReleaseBytes 'https://api.github.com/repositories/1457599682/releases?per_page=100' 4MB
     $list=ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($raw))
     return Select-OptimizerRelease $list $current
 }

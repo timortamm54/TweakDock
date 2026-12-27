@@ -14,6 +14,7 @@ namespace WinOptimizer {
         public string Name { get { return FullName.Substring(FullName.LastIndexOf('\\') + 1); } }
         public string DirectoryName { get { return FullName.Substring(0, FullName.LastIndexOf('\\')); } }
         public long Length { get; internal set; }
+        internal DateTime CreatedUtc;
         public DateTime LastWriteTimeUtc { get; internal set; }
         public DateTime LastWriteTime { get { return LastWriteTimeUtc.ToLocalTime(); } }
     }
@@ -111,7 +112,7 @@ namespace WinOptimizer {
                             long length=Combine(f.SizeHigh,f.SizeLow);
                             if (length < minimum) continue;
                             matched++;
-                            result.Add(new FileEntry { FullName=path, Length=length, LastWriteTimeUtc=Time(f.Modified) });
+                            result.Add(new FileEntry { FullName=path, CreatedUtc=Time(f.Created), Length=length, LastWriteTimeUtc=Time(f.Modified) });
                             if (maximum > 0 && result.Count == maximum*2) {
                                 result.Sort(order); result.RemoveRange(maximum,result.Count-maximum);
                             }
@@ -129,9 +130,9 @@ namespace WinOptimizer {
             return result;
         }
 
-        static FileStream OpenSnapshot(FileEntry entry,string[] roots,bool allowMove) {
+        static FileStream OpenSnapshot(FileEntry entry,string[] roots,bool allowMove,bool permanent=false) {
             if (IsProtected(entry.FullName,roots)) throw new IOException("⟦ProtectedOrMissing⟧");
-            SafeFileHandle handle=CreateFileW(@"\\?\"+entry.FullName,0x80000000,allowMove ? 5u : 1u,IntPtr.Zero,3,0x08200000,IntPtr.Zero);
+            SafeFileHandle handle=CreateFileW(@"\\?\"+entry.FullName,permanent ? 0x80010000u : 0x80000000u,allowMove ? 5u : 1u,IntPtr.Zero,3,0x08200000,IntPtr.Zero);
             try {
                 if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
                 FileInfoNative info;
@@ -140,7 +141,7 @@ namespace WinOptimizer {
                 uint length=GetFinalPathNameByHandleW(handle,path,(uint)path.Capacity,0);
                 if (length==0 || length>=path.Capacity || !String.Equals(path.ToString(),@"\\?\"+entry.FullName,StringComparison.OrdinalIgnoreCase) ||
                     (info.Attributes & (Reparse|SystemFile|Directory)) != 0 || info.Links != 1 ||
-                    Combine(info.SizeHigh,info.SizeLow)!=entry.Length || Time(info.Modified)!=entry.LastWriteTimeUtc) throw new IOException("⟦ChangedOrLinked⟧");
+                    Time(info.Created)!=entry.CreatedUtc || Combine(info.SizeHigh,info.SizeLow)!=entry.Length || Time(info.Modified)!=entry.LastWriteTimeUtc) throw new IOException("⟦ChangedOrLinked⟧");
                 return new FileStream(handle,FileAccess.Read,65536,false);
             } catch { handle.Dispose(); throw; }
         }
@@ -183,15 +184,34 @@ namespace WinOptimizer {
             using (var first=OpenSnapshot(a,roots,false))
             using (var second=OpenSnapshot(b,roots,false)) return EqualBytes(first,second,state);
         }
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool SetFileInformationByHandle(SafeFileHandle h,int kind,ref byte data,uint size);
+
         public static void Recycle(FileEntry entry,FileEntry keeper,string expectedHash,string[] roots,IDictionary state) {
-            if (new DriveInfo(entry.FullName.Substring(0,3)).DriveType != DriveType.Fixed) throw new IOException("⟦RecycleUnavailable⟧");
+            Remove(entry,keeper,expectedHash,roots,state,false);
+        }
+
+        public static void Remove(FileEntry entry,FileEntry keeper,string expectedHash,string[] roots,IDictionary state,bool permanent) {
+            if (!permanent && new DriveInfo(entry.FullName.Substring(0,3)).DriveType != DriveType.Fixed)
+                throw new IOException("⟦RecycleUnavailable⟧");
+            if ((keeper==null) != String.IsNullOrEmpty(expectedHash)) throw new IOException("⟦CopiesChanged⟧");
+            // Deny writes and deletes on the retained file through the entire operation.
             using (var retained=keeper==null ? null : OpenSnapshot(keeper,roots,false))
-            using (var target=OpenSnapshot(entry,roots,true)) {
+            using (var target=OpenSnapshot(entry,roots,!permanent,permanent)) {
                 if (retained!=null && (String.Equals(entry.FullName,keeper.FullName,StringComparison.OrdinalIgnoreCase) ||
-                    HashStream(target,0,state)!=expectedHash || !EqualBytes(retained,target,state))) throw new IOException("⟦CopiesChanged⟧");
+                    HashStream(retained,0,state)!=expectedHash || !EqualBytes(retained,target,state))) throw new IOException("⟦CopiesChanged⟧");
                 if ((bool)state["Cancel"]) throw new OperationCanceledException();
-                RecycleBin.Move(entry.FullName);
+                if (permanent) {
+                    // FileDispositionInfo addresses this verified open file, never a later occupant of the path.
+                    byte delete=1;
+                    if (!SetFileInformationByHandle(target.SafeFileHandle,4,ref delete,1))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                } else {
+                    RecycleBin.Move(entry.FullName);
+                }
             }
+            if (permanent && (GetFileAttributesW(@"\\?\"+entry.FullName)!=UInt32.MaxValue ||
+                Marshal.GetLastWin32Error()!=2)) throw new IOException("⟦RemovalNotVerified⟧");
         }
     }
 

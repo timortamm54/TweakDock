@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Оптимизатор Windows (WinOptimizer): очистка, настройка и обслуживание Windows 10/11.
+    TweakDock: очистка, настройка и обслуживание Windows 10/11.
 
 .DESCRIPTION
     Графическая программа на PowerShell 5.1 (Windows Forms) без внешних зависимостей:
@@ -31,7 +31,7 @@ trap {
     try { [IO.File]::AppendAllText($log, $message + [Environment]::NewLine) } catch {}
     if (-not $SmokeTest) {
         if ($script:Resources) { $message = Get-UiText $message }
-        [System.Windows.Forms.MessageBox]::Show($message, 'WinOptimizer') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($message, 'TweakDock') | Out-Null
     }
     exit 1
 }
@@ -42,6 +42,7 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName Microsoft.VisualBasic
 Add-Type -Name Win -Namespace Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
 [StructLayout(LayoutKind.Sequential, Pack=1)]
 public struct BinInfo { public uint Size; public long Bytes, Items; }
 [DllImport("shell32.dll", CharSet=CharSet.Unicode, PreserveSig=false)]
@@ -121,7 +122,7 @@ if (-not $SmokeTest -and -not $principal.IsInRole([Security.Principal.WindowsBui
     try {
         Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
     } catch {
-        [System.Windows.Forms.MessageBox]::Show((Get-UiText '⟦AdministratorPrivilegesAreRequired⟧'), 'WinOptimizer') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show((Get-UiText '⟦AdministratorPrivilegesAreRequired⟧'), 'TweakDock') | Out-Null
     }
     exit
 }
@@ -173,6 +174,7 @@ function New-OptimizerDialog([string]$text, [string]$kind) {
     $title.Text = Get-UiText ('⟦Dialog' + $kind + '⟧')
     $title.Font = [Drawing.Font]::new('Segoe UI Semibold',15)
     $title.ForeColor = switch ($kind) {
+        'Permanent' { $script:Pal.Bad }
         'Error' { $script:Pal.Bad }
         'Warning' { $script:Pal.Warn }
         default { $script:Pal.Text }
@@ -190,21 +192,23 @@ function New-OptimizerDialog([string]$text, [string]$kind) {
     $body.BackColor = $dialog.BackColor
     $body.ForeColor = $script:Pal.Text
     $body.Font = $dialog.Font
-    $body.Text = (Get-UiText $text) -replace '(?<!\r)\n', [Environment]::NewLine
+    $message=if ($kind -eq 'Permanent') { $text } else { Get-UiText $text }
+    $body.MaxLength=0
+    $body.Text = $message -replace '(?<!\r)\n', [Environment]::NewLine
     $buttons = [Windows.Forms.FlowLayoutPanel]::new()
     $buttons.Dock = 'Bottom'
     $buttons.Height = [int](56*$scaleFactor)
     $buttons.FlowDirection = 'RightToLeft'
     $buttons.WrapContents = $false
-    $choices = if ($kind -eq 'Question') { 'Decline','Confirm' } else { 'DialogClose' }
+    $choices = if ($kind -eq 'Permanent') { 'Cancel','DeleteNow' } elseif ($kind -eq 'Question') { 'Decline','Confirm' } else { 'DialogClose' }
     foreach ($choice in $choices) {
-        $style = if ($choice -eq 'Decline') { 'default' } else { 'primary' }
+        $style = if ($choice -eq 'DeleteNow') { 'danger' } elseif ($choice -in 'Decline','Cancel') { 'default' } else { 'primary' }
         $button = New-Btn (Get-UiText ('⟦' + $choice + '⟧')) ([int](116*$scaleFactor)) $style
         $button.Height = [int](38*$scaleFactor)
         $button.Margin = [Windows.Forms.Padding]::new(10,($buttons.Height-$button.Height),0,0)
-        $button.DialogResult = switch ($choice) { 'Decline' { 'No' } 'Confirm' { 'Yes' } default { 'OK' } }
+        $button.DialogResult = switch ($choice) { 'Cancel' { 'Cancel' } 'DeleteNow' { 'Yes' } 'Decline' { 'No' } 'Confirm' { 'Yes' } default { 'OK' } }
         $buttons.Controls.Add($button)
-        if ($choice -ne 'Confirm') {
+        if ($choice -notin 'Confirm','DeleteNow') {
             $dialog.CancelButton = $button
             $dialog.AcceptButton = $button
             $dialog.ActiveControl = $null
@@ -1838,8 +1842,78 @@ function Fit-LastColumn($lv) {
     } catch {}
 }
 
+# Windows renders group text in black even with DarkMode_Explorer on some builds.
+# Paint only the group headers. Leave row drawing and selection to the normal controls.
+Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Drawing;
+using System.Windows.Forms;
+namespace TweakDock {
+    public sealed class FileList : ListView {
+        [StructLayout(LayoutKind.Sequential)]
+        struct Rect { public int left,top,right,bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Group {
+            public int size, mask;
+            public IntPtr header;
+            public int count;
+            public IntPtr footer;
+            public int footerLen, id, maskState, state, align;
+            public IntPtr subtitle;
+            public uint subLen;
+            public IntPtr task;
+            public uint taskLen;
+            public IntPtr descriptionTop;
+            public uint topLen;
+            public IntPtr descriptionBottom;
+            public uint bottomLen, image, extended, first, items;
+            public IntPtr subset;
+            public int subsetLen;
+        }
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr id,ref Group group);
+        public int HeadersPainted {get; private set;}
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr id,ref Rect rect);
+        protected override void WndProc(ref Message m) {
+            base.WndProc(ref m);
+            // WM_PAINT or WM_PRINTCLIENT. Only paint visible native group rectangles.
+            if ((m.Msg!=15 && m.Msg!=0x318) || !IsHandleCreated || !ShowGroups || Groups.Count==0) return;
+            using(var gr=m.WParam==IntPtr.Zero ? CreateGraphics() : Graphics.FromHdc(m.WParam))
+            using(var brush=new SolidBrush(BackColor)) {
+                int top=Font.Height+4;
+                gr.SetClip(new Rectangle(0,top,ClientSize.Width,Math.Max(0,ClientSize.Height-top)));
+                // The native control may prepend a default group. Read the actual
+                // caption by native index rather than pairing it with Groups[i].
+                IntPtr buffer=Marshal.AllocHGlobal(1024);
+                try {
+                var group=new Group {size=Marshal.SizeOf(typeof(Group)),mask=17};
+                for(int i=0;i<=Groups.Count;i++) {
+                    group.header=buffer;
+                    group.count=512;
+                    Marshal.WriteInt16(buffer,0);
+                    if(SendMessage(Handle,0x1099,(IntPtr)i,ref group)==IntPtr.Zero) continue;
+                    var bounds=new Rect {top=1};
+                    if(SendMessage(Handle,0x1062,(IntPtr)group.id,ref bounds)==IntPtr.Zero) continue;
+                    if(bounds.top>=ClientSize.Height) break;
+                    if(bounds.bottom<=top || bounds.bottom<=bounds.top) continue;
+                    string caption=Marshal.PtrToStringUni(group.header);
+                    if(String.IsNullOrEmpty(caption)) continue;
+                    var rect=Rectangle.FromLTRB(0,bounds.top,ClientSize.Width,bounds.bottom);
+                    gr.FillRectangle(brush,rect);
+                    rect.Inflate(-10,0);
+                    TextRenderer.DrawText(gr,caption,Font,rect,ForeColor,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis|TextFormatFlags.PreserveGraphicsClipping);
+                    HeadersPainted++;
+                }
+                } finally { Marshal.FreeHGlobal(buffer); }
+            }
+        }
+    }
+}
+"@
 function New-List([bool]$checks) {
-    $lv = New-Object System.Windows.Forms.ListView
+    $lv = New-Object TweakDock.FileList
     $lv.Dock = 'Fill'
     $lv.View = 'Details'
     $lv.FullRowSelect = $true
@@ -2074,6 +2148,7 @@ function Complete-Bg {
     try { $bg.PS.Dispose() } catch {}
     Set-BusyUi $false ''
     if ($script:Sync.Error) {
+        $script:ProfileRequest=$null
         if ($SmokeTest) { throw $script:Sync.Error }
         Write-Log ('⟦Error⟧' + $script:Sync.Error)
         $script:ScanThenClean = $false
@@ -2086,7 +2161,7 @@ function Complete-Bg {
     if (($script:Sync.Error -or $script:Sync.Cancel) -and -not $script:CloseWhenIdle) {
         if ($bg.Title -in '⟦ApplyingSettings⟧','⟦RestoringSettings⟧') { $script:RefreshAfterFailure = $true }
     }
-    if ($bg.OnDone -and -not $script:Sync.Error -and (-not $script:Sync.Cancel -or $bg.Title -eq '⟦MovingFilesToTheRecycleBin⟧')) {
+    if ($bg.OnDone -and -not $script:Sync.Error -and (-not $script:Sync.Cancel -or $bg.Title -in '⟦MovingFilesToTheRecycleBin⟧','⟦DeletingFiles⟧')) {
         try { & $bg.OnDone } catch {
             if ($SmokeTest) { throw }
             Write-Log ('⟦CouldNotProcessTheResult⟧' + $_.Exception.Message)
@@ -2107,6 +2182,7 @@ function Complete-UiQueue {
 function Stop-BgNow {
     $script:Sync.Cancel = $true
     $script:btnCancel.Enabled = $false
+    $script:ProfileRequest=$null
     $script:BgQueue.Clear()
     $script:ScanThenClean = $false
 }
@@ -2714,15 +2790,17 @@ $nudLf.Margin = New-Object System.Windows.Forms.Padding(4, 8, 4, 0)
 $btnLfFind = New-Btn '⟦Find⟧' 90 'primary'
 $barL1.Controls.AddRange(@((New-Lbl '⟦Folder⟧'), $txtLf, $btnLfBrowse, (New-Lbl '⟦MinimumSizeMb⟧'), $nudLf, $btnLfFind))
 $btnLfShow = New-Btn '⟦ShowInFolder⟧' 150
-$btnLfDel = New-Btn '⟦RecycleCheckedFiles⟧' 190 'danger'
+$btnLfDel = New-Btn '⟦RecycleCheckedFiles⟧' 190
+$btnLfPermanent = New-Btn '⟦DeletePermanent⟧' 165 'danger'
 $lblLfStat = New-Lbl ''
-$barL2.Controls.AddRange(@($btnLfShow, $btnLfDel, $lblLfStat))
+$barL2.Controls.AddRange(@($btnLfShow, $btnLfDel,$btnLfPermanent, $lblLfStat))
 $pgLarge.Controls.Add($lvL)
 $pgLarge.Controls.Add($barL2)
 $pgLarge.Controls.Add($barL1)
 
 $btnLfBrowse.Add_Click({ Pick-Folder $txtLf })
 $btnLfFind.Add_Click({ Invoke-LargeSearch })
+$btnLfPermanent.Add_Click({ Remove-LargeSelected -Permanent })
 $btnLfDel.Add_Click({ Remove-LargeSelected })
 $btnLfShow.Add_Click({
     if ($lvL.SelectedItems.Count -gt 0) {
@@ -2762,10 +2840,11 @@ $btnDupFind = New-Btn '⟦Find⟧' 90 'primary'
 $barD1.Controls.AddRange(@((New-Lbl '⟦Folder⟧'), $txtDup, $btnDupBrowse, (New-Lbl '⟦MinimumSizeMb⟧'), $nudDup, $btnDupFind))
 $btnDupAuto = New-Btn '⟦KeepOldestCopies⟧' 170
 $btnDupNone = New-Btn '⟦ClearSelection⟧' 120
-$btnDupDel = New-Btn '⟦RecycleCheckedFiles⟧' 190 'danger'
+$btnDupDel = New-Btn '⟦RecycleCheckedFiles⟧' 190
+$btnDupPermanent = New-Btn '⟦DeletePermanent⟧' 165 'danger'
 $btnDupShow = New-Btn '⟦ShowInFolder⟧' 140
 $lblDupStat = New-Lbl ''
-$barD2.Controls.AddRange(@($btnDupAuto, $btnDupNone, $btnDupDel, $btnDupShow))
+$barD2.Controls.AddRange(@($btnDupAuto, $btnDupNone, $btnDupDel,$btnDupPermanent, $btnDupShow))
 $barD3 = New-TopBar
 $barD3.Height = 38
 $barD3.Controls.Add($lblDupStat)
@@ -2778,6 +2857,7 @@ $btnDupBrowse.Add_Click({ Pick-Folder $txtDup })
 $btnDupFind.Add_Click({ Invoke-DupSearch })
 $btnDupAuto.Add_Click({ foreach ($it in $lvD.Items) { $it.Checked = (-not $it.Tag.Keep) } })
 $btnDupNone.Add_Click({ foreach ($it in $lvD.Items) { $it.Checked = $false } })
+$btnDupPermanent.Add_Click({ Remove-DupSelected -Permanent })
 $btnDupDel.Add_Click({ Remove-DupSelected })
 $btnDupShow.Add_Click({
     if ($lvD.SelectedItems.Count -gt 0) {
@@ -3247,9 +3327,20 @@ $homeBody.Add_SizeChanged({Update-HomeLayout})
 $homeBody.Add_VisibleChanged({Update-HomeLayout})
 
 
-function Start-QuickOptimize {
+function Open-TweakProfile([ValidateSet('Review','Quick')]$action) {
+    $script:ProfileRequest=$action
     Go-Page '⟦SystemSettings⟧'
-    if ($lvT.Items.Count -eq 0) { Show-Msg '⟦PleaseWaitWhileWinoptimizerChecksThe⟧'; return }
+    if ($lvT.Items.Count) { Complete-ProfileRequest }
+}
+function Complete-ProfileRequest {
+    $action=$script:ProfileRequest
+    $script:ProfileRequest=$null
+    if (!$action) { return }
+    if ($action -eq 'Review') {
+        Select-Profile 1
+        Show-Msg '⟦SafeProfileSelectedReviewTheList⟧'
+        return
+    }
     Select-Profile 1
     $changes = @()
     foreach ($t in $script:Tweaks) {
@@ -3257,18 +3348,14 @@ function Start-QuickOptimize {
     }
     Invoke-ApplyChanges $changes
 }
-$btnHero.Add_Click({ Start-QuickOptimize })
+$btnHero.Add_Click({ Open-TweakProfile 'Quick' })
 $btnSmart.Add_Click({ Go-Page '⟦PcAnalysis⟧'; Start-Analysis })
 $btnQClean.Add_Click({
     Go-Page '⟦DiskCleanup⟧'
     $script:ScanThenClean = $true
     Invoke-Scan
 })
-$btnQOpt.Add_Click({
-    Go-Page '⟦SystemSettings⟧'
-    Select-Profile 1
-    Show-Msg '⟦SafeProfileSelectedReviewTheList⟧'
-})
+$btnQOpt.Add_Click({ Open-TweakProfile 'Review' })
 $btnQRP.Add_Click({
     Start-RestorePointBg ('⟦WinoptimizerManual⟧' + (Get-Date -Format 'yyyy-MM-dd HH:mm'))
 })
@@ -3296,7 +3383,7 @@ function Get-DiagRows {
 
     # 1. Свободное место
     try {
-        $dk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $env:SystemDrive + "'")
+        $dk = Get-CimInstance Win32_LogicalDisk -OperationTimeoutSec 5 -Filter ("DeviceID='" + $env:SystemDrive + "'")
         $pct = 100 * [double]$dk.FreeSpace / [double]$dk.Size
         $txt = ('⟦Free0Of12N0Part1⟧{0}⟦Free0Of12N0Part2⟧{1} ({2:N0}%)' -f (Format-Size $dk.FreeSpace), (Format-Size $dk.Size), $pct)
         if ($pct -lt 8) { Add-Diag '⟦FreeSpaceOnSystemDrive⟧' 'bad' $txt '⟦CriticallyLowSpaceReviewTemporaryFiles⟧' }
@@ -3844,7 +3931,7 @@ function Refresh-Tweaks {
             $res[$t.Id] = [bool](Test-Tweak $t)
         }
         $Sync.Result = $res
-    } -OnDone { Fill-Tweaks $script:Sync.Result }
+    } -OnDone { Fill-Tweaks $script:Sync.Result; Complete-ProfileRequest }
 }
 
 function Fill-Tweaks($states) {
@@ -3995,14 +4082,14 @@ function Invoke-LargeSearch {
     }
 }
 
-function Remove-LargeSelected {
+function Remove-LargeSelected([switch]$Permanent) {
     $sel = @($lvL.Items | Where-Object { $_.Checked })
     if ($sel.Count -eq 0) { Show-Msg '⟦CheckTheFilesToInclude⟧'; return }
     $bad = @($sel | Where-Object { Test-Protected $_.Tag.Path })
     $sel = @($sel | Where-Object { -not (Test-Protected $_.Tag.Path) })
     if ($bad.Count -gt 0) { Write-Log ('⟦ProtectedFilesSkipped⟧' + $bad.Count) }
     if ($sel.Count -eq 0) { return }
-    Start-Recycle $sel $false
+    Start-FileRemoval $sel $false $Permanent.IsPresent
 }
 
 function Clear-DuplicateResults {
@@ -4125,7 +4212,7 @@ function Step-DuplicateDisplay {
     Complete-UiQueue
 }
 
-function Remove-DupSelected {
+function Remove-DupSelected([switch]$Permanent) {
     $items = @($lvD.Items)
     if ($items.Count -eq 0) { return }
     $todo = New-Object System.Collections.Generic.List[object]
@@ -4134,8 +4221,8 @@ function Remove-DupSelected {
         $checked = @($grp.Group | Where-Object { $_.Checked })
         if ($checked.Count -eq 0) { continue }
         if ($checked.Count -eq $grp.Count) { $skipped++; continue }   # нельзя удалять все копии
-        $retained = $grp.Group | Where-Object { -not $_.Checked -and -not (Test-Protected $_.Tag.Path) } | Select-Object -First 1
-        if (-not $retained) { $skipped++; continue }
+        $retained = $grp.Group | Where-Object { -not $_.Checked } | Select-Object -First 1
+        if (-not $retained -or (Test-Protected $retained.Tag.Path)) { $skipped++; continue }
         foreach ($c in $checked) {
             $c.Tag.Retained = $retained.Tag.Entry
             if (Test-Protected $c.Tag.Path) { continue }
@@ -4144,32 +4231,44 @@ function Remove-DupSelected {
     }
     if ($skipped -gt 0) { Write-Log ('⟦GroupsSkippedBecauseEveryCopyWas⟧' + $skipped + '⟦KeepAtLeastOneCopy⟧') }
     if ($todo.Count -eq 0) { Show-Msg '⟦NothingToRemoveLeaveAtLeast⟧'; return }
-    Start-Recycle $todo $true
+    Start-FileRemoval $todo $true $Permanent.IsPresent
 }
 
-function Start-Recycle($selection, [bool]$duplicates) {
+function Start-FileRemoval($selection, [bool]$duplicates, [bool]$permanent) {
     $sum = [long]0
     $rows = foreach ($item in $selection) {
         $sum += [long]$item.Tag.Length
         $item.Tag
     }
-    if (-not (Ask-Yes ('⟦SendFilesToTheRecycleBin⟧' + $selection.Count + ' (' + (Format-Size $sum) + ')?'))) { return }
-    Start-Bg -Title '⟦MovingFilesToTheRecycleBin⟧' -Data @{ Rows = @($rows); Duplicates = $duplicates } -Work {
+    $summary = [string]$selection.Count + ' (' + (Get-UiText (Format-Size $sum)) + ')'
+    if ($permanent) {
+        $message=(Get-UiText '⟦DeleteWarning⟧')+$summary+"`r`n`r`n"+(@($rows | ForEach-Object Path) -join "`r`n")
+        if ((Show-OptimizerDialog $message 'Permanent') -ne 'Yes') { return }
+        $title='⟦DeletingFiles⟧'
+    } else {
+        if (-not (Ask-Yes ('⟦SendFilesToTheRecycleBin⟧'+$summary+"?`r`n`r`n"+'⟦SpaceAfterEmptying⟧'))) { return }
+        $title='⟦MovingFilesToTheRecycleBin⟧'
+    }
+    Start-Bg -Title $title -Data @{ Rows = @($rows); Duplicates = $duplicates; Permanent=$permanent } -Work {
         param($Req)
+        $blocked=@{}
         $done = @{}
         $failed = 0
         foreach ($row in $Req.Rows) {
             if ($Sync.Cancel) { break }
-            $Sync.Progress = '⟦Recycling⟧' + $row.Path
+            if ($Req.Duplicates -and $blocked[$row.GroupId]) { $failed++; continue }
+            $Sync.Progress = $(if ($Req.Permanent) {'⟦DeletingFiles⟧'} else {'⟦Recycling⟧'}) + $row.Path
             try {
-                Send-ToRecycle $row
+                if ($Req.Duplicates -and (!$row.Retained -or !$row.Hash)) { throw '⟦CopiesChanged⟧' }
+                [WinOptimizer.FileSearch]::Remove($row.Entry,$row.Retained,$row.Hash,$script:ProtectedRoots,$Sync,$Req.Permanent)
                 $done[$row.Path] = $true
             } catch {
                 $failed++
-                Write-Log ('⟦CouldNotRecycle⟧' + $row.Path + ': ' + $_.Exception.GetBaseException().Message)
+                if ($Req.Duplicates) { $blocked[$row.GroupId]=$true }
+                Write-Log ($(if ($Req.Permanent) {'⟦DeleteFailed⟧'} else {'⟦CouldNotRecycle⟧'}) + $row.Path + ': ' + $_.Exception.GetBaseException().Message)
             }
         }
-        $Sync.Result = @{ Done = $done; Failed = $failed; Duplicates = $Req.Duplicates }
+        $Sync.Result = @{ Done = $done; Failed = $failed; Duplicates = $Req.Duplicates; Permanent=$Req.Permanent }
     } -OnDone {
         $result = $script:Sync.Result
         $list = if ($result.Duplicates) { $lvD } else { $lvL }
@@ -4196,7 +4295,7 @@ function Start-Recycle($selection, [bool]$duplicates) {
                 $lblDupStat.Text = '⟦DuplicateGroups⟧' + $number + '⟦Reclaimable⟧' + (Format-Size $remaining)
             } else { $lblLfStat.Text = '⟦FilesShown⟧' + $lvL.Items.Count }
         } finally { $list.EndUpdate() }
-        Write-Log ('⟦FilesRecycled⟧' + $result.Done.Count)
+        Write-Log ($(if ($result.Permanent) {'⟦DeletedPermanently⟧'} else {'⟦FilesRecycled⟧'}) + $result.Done.Count)
         if ($result.Failed) { Show-Msg ('⟦SkippedFiles⟧' + $result.Failed) 'Warning' }
     }
 }
@@ -4206,12 +4305,17 @@ function Refresh-Home {
         param($Req)
         $r = @{}
         try {
-            $os = Get-CimInstance Win32_OperatingSystem
-            $r.OS = [string]$os.Caption; $r.Build = [string]$os.BuildNumber
-            $r.TotalKB = [double]$os.TotalVisibleMemorySize; $r.FreeKB = [double]$os.FreePhysicalMemory
-            $r.Boot = $os.LastBootUpTime
-            $dk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='" + $env:SystemDrive + "'")
-            $r.DSize = [double]$dk.Size; $r.DFree = [double]$dk.FreeSpace
+            $memory=[Microsoft.VisualBasic.Devices.ComputerInfo]::new()
+            $r.TotalKB=$memory.TotalPhysicalMemory/1KB
+            $r.FreeKB=$memory.AvailablePhysicalMemory/1KB
+            $r.Boot=(Get-Date).AddMilliseconds(-[double][Native.Win]::GetTickCount64())
+            $info=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+            $r.Build=$info.CurrentBuildNumber
+            $r.OS=$info.ProductName
+            if ([int]$r.Build -ge 22000) { $r.OS=$r.OS -replace 'Windows 10','Windows 11' }
+            $dk=[IO.DriveInfo]::new($env:SystemDrive)
+            $r.DSize=$dk.TotalSize
+            $r.DFree=$dk.AvailableFreeSpace
         } catch { $r.Error = $_.Exception.Message }
         $Sync.Result = $r
     } -OnDone {
@@ -5085,7 +5189,7 @@ $brandTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
 $brandTitle.Location = New-Object System.Drawing.Point(68, 22)
 $brandSub = New-Object System.Windows.Forms.Label
 $brandSub.AutoSize = $true
-$brandSub.Text = 'Windows 10 / 11'
+$brandSub.Text = '⟦ProductSubtitle⟧'
 $brandSub.ForeColor = $script:Pal.Muted
 $brandSub.BackColor = $script:Pal.SideBack
 $brandSub.Font = New-Object System.Drawing.Font('Segoe UI', 9)
@@ -5144,6 +5248,7 @@ function Show-Page([int]$i) {
     if ($snap) { Start-Fade $script:content $snap 170 $false ([int](18 * $script:Scale)) }
     switch ($script:Pages[$i].Tag.Title) {
         '⟦Home⟧' { Refresh-Home }
+        '⟦SystemSettings⟧' { if (!$lvT.Items.Count) { Refresh-Tweaks } }
         '⟦RemoveApps⟧' { if ($lvA.Items.Count -eq 0) { Scan-Apps } }
         '⟦Startup⟧' { Refresh-Startup }
     }
@@ -5248,8 +5353,12 @@ function Update-WindowLayout {
         $width=[Math]::Max($width,$textWidth+[int](75*$factor)+4)
     }
     $side.Width=$width
-    $brandSub.Top=$brandTitle.Bottom+2
-    $brand.Height=[Math]::Max(88,$brandSub.Bottom+12)
+    $brandSub.AutoSize=$false
+    $brandSub.Left=16
+    $brandSub.Width=$side.Width-32
+    $brandSub.Height=Get-WrappedHeight $brandSub $brandSub.Width
+    $brandSub.Top=[Math]::Max($brandPic.Bottom,$brandTitle.Bottom)+4
+    $brand.Height=[Math]::Max(88,$brandSub.Bottom+8)
     $verBar.Height=[int](30*$factor)
     $byLbl.Width=[int](118*$factor)
     foreach ($bar in $barL1,$barL2,$barD1,$barD2,$barAn1,$barAn2,$barC,$barT,$barS,$barA,$barG) {
@@ -5319,7 +5428,9 @@ $form.Add_Shown({
             $firstRow = $lvT.Items[0]
             $firstRow.Checked = $true
             $typedPath = $txtLf.Text
+            [Windows.Forms.Application]::DoEvents()
             Set-UiLanguage 'en'
+            [Windows.Forms.Application]::DoEvents()
             if (-not $firstRow.Checked -or $txtLf.Text -cne $typedPath -or $lvT.Items[0] -ne $firstRow) { throw 'Language change lost UI state' }
             if ($btnApply.Text -ne 'Apply changes' -or (Get-Setting 'language') -ne 'en') { throw 'English UI smoke test failed' }
             Set-UiLanguage 'ru'
@@ -5368,7 +5479,7 @@ $form.Add_Shown({
         $form.Close()
         return
     }
-    Refresh-Tweaks
+    # File tools must not wait for service and scheduled-task discovery.
     Start-SoundGen
     Set-MenuSelected 0
     $script:UiReady = $true

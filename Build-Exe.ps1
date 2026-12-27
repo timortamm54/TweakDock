@@ -1,7 +1,7 @@
 ﻿# Run in Windows PowerShell 5.1. A successful build has passed the UI/worker smoke test.
 [CmdletBinding()]
 param([string]$Out,[switch]$StageForGuest)
-if (-not $Out) { $Out = Join-Path $PSScriptRoot 'WinOptimizer.exe' }
+if (-not $Out) { $Out = Join-Path $PSScriptRoot 'TweakDock.exe' }
 
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion -lt [version]'5.1') {
@@ -12,7 +12,7 @@ if ([IO.Path]::GetExtension($Out) -ine '.exe') { throw 'Output must have an .exe
 $directory = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Out)).FullName
 $stage = [IO.Directory]::CreateDirectory((Join-Path $directory ('Проверка EXE ' + [guid]::NewGuid()))).FullName
 $inputScript = Join-Path $stage 'BuildInput.ps1'
-$candidate = Join-Path $stage 'WinOptimizer.exe'
+$candidate = Join-Path $stage 'TweakDock.exe'
 Start-Transcript -Path (Join-Path $directory 'Build-Exe.log') -Append | Out-Null
 try {
     $version = '1.0.18'
@@ -51,12 +51,12 @@ try {
     [void][Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
     [IO.File]::WriteAllText($inputScript,$source,(New-Object Text.UTF8Encoding($true)))
-    & $compiler -inputFile $inputScript -outputFile $candidate -noConsole -STA -requireAdmin -supportOS -DPIAware -title WinOptimizer -product WinOptimizer -company Timortamm -version '1.1.0.0'
+    & $compiler -inputFile $inputScript -outputFile $candidate -noConsole -STA -requireAdmin -supportOS -DPIAware -title TweakDock -product TweakDock -company Timortamm -version '1.1.0.0'
     if (-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or (Get-Item -LiteralPath $candidate).Length -lt 4096) { throw 'Compiler produced no usable executable.' }
     [IO.File]::Delete($inputScript)
     if ($StageForGuest) {
         # Never replace an existing build or report success before a guest test.
-        if ([IO.Path]::GetFileName($Out) -cne 'WinOptimizer.unverified.exe') { throw 'Specify a new WinOptimizer.unverified.exe path.' }
+        if ([IO.Path]::GetFileName($Out) -cne 'TweakDock.unverified.exe') { throw 'Specify a new TweakDock.unverified.exe path.' }
         [IO.File]::Move($candidate,$Out)
         Write-Warning "Unverified candidate for guest testing only: $Out"
         return
