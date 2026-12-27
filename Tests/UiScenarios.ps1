@@ -38,11 +38,21 @@ function Test-UiScenarios {
         Write-Log "QA rows=$($lvD.Items.Count) groups=$($lvD.Groups.Count) scanMs=$($data.DupScanMs) sortMs=$($data.DupSortMs) displayMs=$($data.DupRenderMs) ticks=$($data.DupTicks) peakMs=$($data.DupPeakMs) uiMs=$($uiClock.ElapsedMilliseconds)"
         if ($lvD.Items.Count -ne $count -or $lvD.Groups.Count -ne 191 -or $data.DupTicks -lt 2) { throw 'Incomplete duplicate results' }
         $first=$lvD.Items[0]
+        $first.Selected=$true
+        $first.Focused=$true
+        $listHandle=$lvD.Handle
         $uiClock.Restart()
-        Set-UiLanguage 'ru'
-        [Windows.Forms.Application]::DoEvents()
-        if ($lvD.Groups[0].Header -notlike 'Набор 1*') { throw ('Wrong header '+$lvD.Groups[0].Header) }
-        Set-UiLanguage 'en'
+        foreach ($language in 'ru','en') {
+            $translationClock=[Diagnostics.Stopwatch]::StartNew()
+            Set-UiLanguage $language
+            $ms=$translationClock.ElapsedMilliseconds
+            if ($lvD.Handle -ne $listHandle -or !$first.Selected -or !$first.Focused) { throw 'Duplicate list recreated or lost selection' }
+            $prefix=if ($language -eq 'ru') {'Набор 1*'} else {'Group 1*'}
+            if ($lvD.Groups[0].Header -notlike $prefix) { throw ('Wrong header '+$lvD.Groups[0].Header) }
+            if ($first.SubItems[1].Text -ne (Get-UiText (Format-Size $first.Tag.Length))) { throw 'Wrong unit' }
+            Write-Log "QA switch=$language groupsMs=$script:LastGroupTranslationMs totalMs=$ms"
+            [Windows.Forms.Application]::DoEvents()
+        }
         Write-Log "QA language roundtripMs=$($uiClock.ElapsedMilliseconds) checked=$($lvD.CheckedItems.Count)"
         if ($lvD.CheckedItems.Count -ne $count-191 -or $first -ne $lvD.Items[0] -or $first.Checked -or $lvD.Groups[0].Header -notlike 'Group 1*') { throw 'Duplicate selection lost' }
         foreach ($g in $lvD.Groups) {
@@ -84,6 +94,14 @@ function Test-UiScenarios {
                 $form.Refresh()
                 if ($valDisk.Width -lt $mDiskCard.Width-$mDiskCard.Padding.Horizontal-3) { throw 'Metric width lost' }
                 if ($hdrSub.Right -gt $hdr.Width -or $hdrSub.Bottom -gt $hdr.Height) { throw 'Page header clipped' }
+                if ($hdrTitle.Bottom -ge $hdrSub.Top -or $hdrTitle.Height -lt (Get-WrappedHeight $hdrTitle $hdrTitle.Width) -or
+                    $hdrSub.Height -lt (Get-WrappedHeight $hdrSub $hdrSub.Width)) { throw "Header overlap $lang $w" }
+                foreach ($button in $btnLog,$btnCancel,$btnDupBrowse,$btnDupDel,$btnDupAuto,$btnDupNone,$btnDupShow,$btnDupFind) {
+                    $need=[Windows.Forms.TextRenderer]::MeasureText($button.Text,$button.Font)
+                    if ($need.Width -gt $button.Width -or $need.Height -gt $button.Height) { throw "Button clipped $lang $($button.Text)" }
+                }
+                if ($script:MenuItemH*$script:MenuLabels.Count -gt $menu.Height -or $script:MenuItemH -lt $menuFont.Height) { throw 'Menu height' }
+                Write-Log "QA header=$($hdrTitle.Bottom)/$($hdrSub.Top) menu=$($menu.Width)x$script:MenuItemH"
                 Save-UiProbe $homeBody "home-$lang-$zoom-$w"
                 if ($zoom -eq 1 -and $w -eq 1180) {
                     $previous=@($valRam.Text,$valDisk.Text,$valUp.Text,$subUp.Text,$subRam.Text,$subDisk.Text,$mRam.Tag.Pct,$mDisk.Tag.Pct)
@@ -144,15 +162,38 @@ function Test-ReleaseBanner {
     Set-UiLanguage 'ru'
     if ($updateText.Text -notmatch 'Быстрый поиск' -or $downloadBtn.Right -gt $laterBtn.Left) {throw 'Banner localization'}
     Save-UiProbe $updateBanner 'update-ru'
+    $fixture=$script:Offer
     $laterBtn.PerformClick()
     if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Deferral failed'}
+    # Exercise the actual button while intercepting browser launch and the confirmation.
+    function Ask-Yes {param($message) $script:ManualPrompt=$message; return $script:AcceptManual}
+    function Start-Process {param($FilePath,$ErrorAction) $script:ManualTarget=$FilePath}
+    foreach ($accept in $false,$true) {
+        $script:ManualPrompt=$script:ManualTarget=$null
+        $script:AcceptManual=$accept
+        $script:Offer=$fixture
+        Show-UpdateBanner
+        $downloadBtn.PerformClick()
+        if ($script:ManualPrompt -notlike '*⟦UpdateManual⟧*' -or
+            ($accept -and $script:ManualTarget -ne 'https://github.com/timortamm54/WinOptimizer/releases/tag/v1.2.0') -or
+            (!$accept -and $script:ManualTarget)) {throw 'Manual update consent or URL'}
+    }
+    Write-Log 'QA manual URL and consent PASS (browser intercepted)'
     Set-Item Function:Read-ReleaseBytes -Value {throw 'Simulated offline'}
     Start-UpdateRequest
     $updateTimer.Stop()
     if (-not (Wait-TestOperation $script:UpdateJob.Handle 15000)) {throw 'Offline timeout'}
     Receive-UpdateResult
     if ($script:Offer -or $updateBanner.Visible -or $script:UpdateJob) {throw 'Offline UI failed'}
+    $bad=[byte[]]::new(5000)
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $hash=[BitConverter]::ToString($sha.ComputeHash($bad)).Replace('-','') } finally { $sha.Dispose() }
+    $rejected=$false
+    try { Save-OptimizerArchive @{size=$bad.Length;digest="sha256:$hash"} $bad }
+    catch { $rejected=$_.Exception.InnerException -is [IO.InvalidDataException] }
+    if (!$rejected) {throw 'Malformed update ZIP not rejected as expected'}
     Write-Log 'QA banner, defer, offline PASS'
+    Write-Log 'QA malformed ZIP PASS'
 }
 function Test-LanguageMenu($lang,$zoom) {
     $homeBody.ScrollControlIntoView($fxRow)

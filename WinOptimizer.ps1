@@ -96,6 +96,7 @@ try { [void][Native.Win]::SetProcessDPIAware() } catch {}
 try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch {}
 $script:Scale = 1.0
 try { $g0 = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:Scale = [double]($g0.DpiX / 96.0); $g0.Dispose() } catch {}
+$script:DisplayScale = $script:Scale
 
 # ---------- 0. Права администратора ----------
 $script:LogDir  = Join-Path $env:ProgramData 'WinOptimizer'
@@ -1812,7 +1813,9 @@ function New-TopBar {
     $p = New-Object System.Windows.Forms.FlowLayoutPanel
     $p.Dock = 'Top'
     $p.Height = 46
-    $p.WrapContents = $false
+    $p.WrapContents = $true
+    $p.AutoSize = $true
+    $p.AutoSizeMode = 'GrowAndShrink'
     $p.Padding = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
     return $p
 }
@@ -2732,11 +2735,13 @@ $lvD = New-List $true
 $lvD.ShowGroups = $true
 $lvD.Add_ItemCheck({
     param($sender,$eventArgs)
-    if ($eventArgs.NewValue -ne 'Checked' -or $eventArgs.Index -lt 0) { return }
+    if ($script:FillingDuplicates -or $eventArgs.NewValue -ne 'Checked' -or $eventArgs.Index -lt 0) { return }
     $item = $sender.Items[$eventArgs.Index]
-    if (-not $item.Group -or $script:FillingDuplicates) { return }
-    $others = @($item.Group.Items | Where-Object { $_ -ne $item -and -not $_.Checked })
-    if (-not $others.Count) { $eventArgs.NewValue = 'Unchecked' }
+    if (-not $item.Group) { return }
+    foreach ($other in $item.Group.Items) {
+        if ($other -ne $item -and -not $other.Checked) { return }
+    }
+    $eventArgs.NewValue = 'Unchecked'
 })
 Add-Col $lvD '⟦Name⟧' 230
 Add-Col $lvD '⟦Size⟧' 90
@@ -4018,37 +4023,33 @@ function Invoke-DupSearch {
     }
 }
 
-# A group header change in a populated .NET Framework ListView recreates its
-# native handle. Translate detached groups and cells before adding them.
-function Update-DuplicateCaptions($list,[switch]$Renumber) {
+# Updating attached group headers recreates the native ListView on .NET
+# Framework. Detach just the groups. Their rows stay in the same list with
+# the same check states, selection, tags and group membership.
+function Update-DuplicateCaptions($list) {
+    $pattern=Get-UiText '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧'
+    $sizes=@{}
     $groups = [Windows.Forms.ListViewGroup[]]@($list.Groups)
-    $rows = [Windows.Forms.ListViewItem[]]@($list.Items)
-    $membership = @(foreach ($row in $rows) { $row.Group })
+    if (-not $groups.Length) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $list.BeginUpdate()
-    $script:FillingDuplicates = $true
     try {
-        $list.Items.Clear()
         $list.Groups.Clear()
-        for ($i=0; $i -lt $rows.Length; $i++) { $rows[$i].Group = $membership[$i] }
         $number = 0
         foreach ($group in $groups) {
-            $size = Format-Size $group.Items[0].Tag.Length
-            $sizeText = Get-UiText $size
-            foreach ($member in $group.Items) { $member.SubItems[1].Text = $sizeText }
-            if ($Renumber) {
-                $number++
-                $group.Header = '⟦Group01Copies2EachPart1⟧{0}: {1}⟦Group01Copies2EachPart3⟧{2}⟦Group01Copies2EachPart4⟧' -f $number,$group.Items.Count,$size
+            $number++
+            $length=$group.Items[0].Tag.Length
+            if (!$sizes.ContainsKey($length)) { $sizes[$length]=Get-UiText (Format-Size $length) }
+            $sizeText=$sizes[$length]
+            foreach ($member in $group.Items) {
+                if ($member.SubItems[1].Text -cne $sizeText) { $member.SubItems[1].Text = $sizeText }
             }
-            Update-Caption $group Header
+            $group.Header = $pattern -f $number,$group.Items.Count,$sizeText
         }
     } finally {
-        try {
-            $list.Groups.AddRange($groups)
-            $list.Items.AddRange($rows)
-        } finally {
-            try { $list.EndUpdate() } finally { $script:FillingDuplicates = $false }
-        }
+        try { $list.Groups.AddRange($groups) } finally { $list.EndUpdate() }
     }
+    if ($UiTest) { $script:LastGroupTranslationMs=$clock.ElapsedMilliseconds }
 }
 
 function Step-DuplicateDisplay {
@@ -4178,7 +4179,7 @@ function Start-Recycle($selection, [bool]$duplicates) {
                     $size = $group.Items[0].Tag.Length
                     $remaining += $size * ($group.Items.Count - 1)
                 }
-                Update-DuplicateCaptions $lvD -Renumber
+                Update-DuplicateCaptions $lvD
                 $lblDupStat.Text = '⟦DuplicateGroups⟧' + $number + '⟦Reclaimable⟧' + (Format-Size $remaining)
             } else { $lblLfStat.Text = '⟦FilesShown⟧' + $lvL.Items.Count }
         } finally { $list.EndUpdate() }
@@ -4814,7 +4815,7 @@ $hdrLine.Dock = 'Bottom'
 $hdrLine.Height = 1
 $hdrLine.BackColor = $script:Pal.Line
 $hdrTitle = New-Object System.Windows.Forms.Label
-$hdrTitle.AutoSize = $true
+$hdrTitle.AutoSize = $false
 $hdrTitle.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 19)
 $hdrTitle.ForeColor = $script:Pal.Text
 $hdrTitle.Location = New-Object System.Drawing.Point(24, 12)
@@ -4824,10 +4825,17 @@ $hdrSub.ForeColor = $script:Pal.Muted
 $hdrSub.Location = New-Object System.Drawing.Point(26, 52)
 $hdrSub.Size = New-Object System.Drawing.Size(900, 32)
 function Update-PageHeader {
-    $hdrSub.Width=[Math]::Max(80,$hdr.ClientSize.Width-2*$hdrSub.Left)
-    $hdrSub.Height=Get-WrappedHeight $hdrSub $hdrSub.Width
-    $hdr.Height=$hdrSub.Bottom+[int](12*$script:Scale)
+    if ($script:HeaderLayout -or $hdr.ClientSize.Width -lt 100) { return }
+    $script:HeaderLayout=$true
+    try {
+        $gap=[int](12*$script:DisplayScale)
+        $width=[Math]::Max(80,$hdr.ClientSize.Width-4*$gap)
+        $hdrTitle.SetBounds(2*$gap,$gap,$width,(Get-WrappedHeight $hdrTitle $width))
+        $hdrSub.SetBounds(2*$gap,($hdrTitle.Bottom+2),$width,(Get-WrappedHeight $hdrSub $width))
+        $hdr.Height=$hdrSub.Bottom+$gap
+    } finally { $script:HeaderLayout=$false }
 }
+$hdrTitle.Add_TextChanged({Update-PageHeader})
 $hdr.Add_SizeChanged({Update-PageHeader})
 $hdrSub.Add_TextChanged({Update-PageHeader})
 $hdr.Controls.AddRange(@($hdrLine, $hdrTitle, $hdrSub))
@@ -4890,9 +4898,26 @@ $btnLog.Add_Click({
     if ($script:txtLog.Visible) { $script:btnLog.Text = '⟦Log⟧' } else { $script:btnLog.Text = '⟦Log711⟧' }
 })
 $statusBar.Controls.AddRange(@($sbLine, $btnLog, $prog, $btnCancel, $lblStatus))
-$statusBar.Add_Layout({
-    $lblStatus.Width = [Math]::Max(0, $btnCancel.Left - $lblStatus.Left - 10)
-})
+function Update-StatusLayout {
+    if ($script:StatusLayout -or $statusBar.ClientSize.Width -lt 200) { return }
+    $script:StatusLayout=$true
+    try {
+        $gap=[int](8*$script:DisplayScale)
+        $h=[Math]::Max(24,$btnLog.Font.Height+8)
+        $statusBar.Height=$h+10
+        $logWidth=[Windows.Forms.TextRenderer]::MeasureText($btnLog.Text,$btnLog.Font).Width+2*$gap
+        $cancelWidth=[Windows.Forms.TextRenderer]::MeasureText($btnCancel.Text,$btnCancel.Font).Width+2*$gap
+        $btnLog.SetBounds($gap,5,$logWidth,$h)
+        $btnCancel.SetBounds(($statusBar.ClientSize.Width-$gap-$cancelWidth),5,$cancelWidth,$h)
+        $prog.SetBounds(($btnLog.Right+$gap),[int](2+$h/2),[Math]::Min(120,[int]($statusBar.Width/7)),6)
+        $x=$prog.Right+$gap
+        $lblStatus.SetBounds($x,5,[Math]::Max(0,$btnCancel.Left-$gap-$x),$h)
+    } finally { $script:StatusLayout=$false }
+}
+$lblStatus.TextAlign='MiddleLeft'
+$statusBar.Add_SizeChanged({Update-StatusLayout})
+$btnLog.Add_TextChanged({Update-StatusLayout})
+$btnCancel.Add_TextChanged({Update-StatusLayout})
 
 $right = New-Object System.Windows.Forms.Panel
 $right.Dock = 'Fill'
@@ -4971,8 +4996,8 @@ function Draw-MenuItem($g, [int]$i, $bnd) {
     $hov = [double]$script:MenuHov[$i]
     $selp = [double]$script:MenuSel[$i]
     $pillCol = Blend-Color (Blend-Color $script:Pal.SideBack $script:Pal.SideHover $hov) $script:Pal.SideSel $selp
-    $mx = [int](10 * $script:Scale)
-    $my = [int](3 * $script:Scale)
+    $mx = [int](10 * $script:DisplayScale)
+    $my = [int](3 * $script:DisplayScale)
     $path = New-RoundPath ($bnd.X + $mx) ($bnd.Y + $my) ($bnd.Width - 2 * $mx) ($bnd.Height - 2 * $my) 10
     $pb = New-Object System.Drawing.SolidBrush($pillCol)
     $g.FillPath($pb, $path)
@@ -4980,23 +5005,27 @@ function Draw-MenuItem($g, [int]$i, $bnd) {
     $path.Dispose()
     if ($selp -gt 0.02) {
         $ab = New-Object System.Drawing.SolidBrush($script:Pal.Accent)
-        $bh = [int](($bnd.Height - 2 * $my - 14 * $script:Scale) * $selp)
-        $bw = [int]([Math]::Max(1, 3 * $script:Scale))
+        $bh = [int](($bnd.Height - 2 * $my - 14 * $script:DisplayScale) * $selp)
+        $bh = [Math]::Max(1,$bh)
+        $bw = [int]([Math]::Max(1, 3 * $script:DisplayScale))
         $by = $bnd.Y + [int](($bnd.Height - $bh) / 2)
         $g.FillRectangle($ab, ($bnd.X + $mx), $by, $bw, $bh)
         $ab.Dispose()
     }
     $fore = Blend-Color (Blend-Color $script:Pal.SideFore $script:Pal.Text $hov) $script:Pal.Accent $selp
-    $x0 = $bnd.X + $mx + [int](16 * $script:Scale) + [int](3 * $script:Scale * $hov)
+    $x0 = $bnd.X + $mx + [int](16 * $script:DisplayScale) + [int](3 * $script:DisplayScale * $hov)
     if ($script:HasIcons -and $i -lt $script:MenuGlyphs.Count) {
-        $ir = New-Object System.Drawing.Rectangle($x0, $bnd.Y, [int](30 * $script:Scale), $bnd.Height)
+        $ir = New-Object System.Drawing.Rectangle($x0, $bnd.Y, [int](30 * $script:DisplayScale), $bnd.Height)
         $glyph = [string][char][int]$script:MenuGlyphs[$i]
         [System.Windows.Forms.TextRenderer]::DrawText($g, $glyph, $script:IconFont, $ir, $fore, $pillCol, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, NoPadding')
-        $x0 += [int](36 * $script:Scale)
+        $x0 += [int](36 * $script:DisplayScale)
     }
     $rect = New-Object System.Drawing.Rectangle($x0, $bnd.Y, ($bnd.Right - $x0 - $mx - 4), $bnd.Height)
     [System.Windows.Forms.TextRenderer]::DrawText($g, (Get-UiText $script:MenuLabels[$i]), $menuFont, $rect, $fore, $pillCol, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis, NoPadding')
 }
+$menu.Add_SizeChanged({
+    $script:MenuItemH = [Math]::Max(1,[Math]::Min([int](46*$script:DisplayScale),[int][Math]::Floor($menu.ClientSize.Height/$script:MenuLabels.Count)))
+})
 $menu.Add_Paint({
     param($sender, $e)
     $g = $e.Graphics
@@ -5198,8 +5227,37 @@ $m0 = @{}
 $m0[[int][System.Drawing.SystemColors]::ControlText.ToArgb()] = $script:Pal.Text
 Convert-Tree $form $m0
 
+function Update-WindowLayout {
+    $factor=$script:DisplayScale
+    $width=[int](240*$factor)
+    foreach ($caption in $script:MenuLabels) {
+        $textWidth=[Windows.Forms.TextRenderer]::MeasureText((Get-UiText $caption),$menuFont).Width
+        $width=[Math]::Max($width,$textWidth+[int](75*$factor)+4)
+    }
+    $side.Width=$width
+    $brandSub.Top=$brandTitle.Bottom+2
+    $brand.Height=[Math]::Max(88,$brandSub.Bottom+12)
+    $verBar.Height=[int](30*$factor)
+    $byLbl.Width=[int](118*$factor)
+    foreach ($bar in $barL1,$barL2,$barD1,$barD2,$barAn1,$barAn2,$barC,$barT,$barS,$barA,$barG) {
+        $bar.SuspendLayout()
+        try {
+            foreach ($item in $bar.Controls) {
+                if ($item -is [Windows.Forms.Button]) {
+                    $measure=[Windows.Forms.TextRenderer]::MeasureText($item.Text,$item.Font)
+                    $item.MinimumSize=[Drawing.Size]::new(($measure.Width+[int](16*$factor)),[Math]::Max(34,$measure.Height+12))
+                } elseif ($item -is [Windows.Forms.NumericUpDown]) {
+                    $item.Width=[Math]::Max($item.Width,[int](76*$factor))
+                }
+            }
+        } finally { $bar.ResumeLayout($true) }
+    }
+    Update-StatusLayout
+    Update-PageHeader
+}
 Update-LanguagePicker
 Update-LocalizedControls $form -Initialize
+Update-WindowLayout
 
 # Only used by the self-test, which manually consumes completed operations.
 function Wait-TestOperation($handle,[int]$timeout) {
@@ -5211,6 +5269,7 @@ function Wait-TestOperation($handle,[int]$timeout) {
     return $true
 }
 $form.Add_Shown({
+    Update-WindowLayout
     Set-NativeTheme
     # консоль остаётся видимой при запуске (чтобы были видны ошибки), после старта окна прячем её
     if (-not $SmokeTest -and $PSCommandPath) { try { [void][Native.Win]::ShowWindow([Native.Win]::GetConsoleWindow(), 0) } catch { Write-Log $_.Exception.Message } }

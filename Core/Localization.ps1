@@ -53,6 +53,7 @@ function Set-UiLanguage([ValidateSet('ru','en')][string]$name) {
     if ($script:LogHistory.Count) { $script:txtLog.Text = Get-UiText (($script:LogHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
     if ($script:MaintenanceHistory.Count) { $script:txtMaintOut.Text = Get-UiText (($script:MaintenanceHistory -join [Environment]::NewLine) + [Environment]::NewLine) }
     Update-LanguagePicker
+    Update-WindowLayout
     Show-UpdateBanner
     Update-HomeLayout
     $menu.Invalidate()
