@@ -11,6 +11,7 @@ function Save-UiProbe($window,$name) {
 function Test-UiScenarios {
     $folder = [IO.Directory]::CreateDirectory((Join-Path $script:LogDir '191 groups')).FullName
     for ($i=0; $i -lt 191; $i++) {
+        if ($i % 16 -eq 0) { [Windows.Forms.Application]::DoEvents() }
         foreach ($n in 1,2) {
             [IO.File]::WriteAllBytes("$folder\$i-$n.bin",[BitConverter]::GetBytes([int]$i))
         }
@@ -27,6 +28,15 @@ function Test-UiScenarios {
         }
         Invoke-DupSearch
         if (!$hdrTitle.Enabled -or !$hdrSub.Enabled -or !$brandTitle.Enabled -or $menu.Enabled -or $pgDup.Enabled) {throw 'Busy UI state'}
+        $lvD.Refresh()
+        $probe=[Drawing.Bitmap]::new(1,1)
+        $canvas=[Drawing.Graphics]::FromImage($probe)
+        try {
+            $center=$lvD.PointToScreen([Drawing.Point]::new(($lvD.Width/2),($lvD.Height/2)))
+            $canvas.CopyFromScreen($center,[Drawing.Point]::Empty,$probe.Size)
+            if ($probe.GetPixel(0,0).ToArgb() -ne $lvD.BackColor.ToArgb()) {throw 'Busy list background mismatch'}
+            Write-Log 'QA empty list palette PASS'
+        } finally { $canvas.Dispose(); $probe.Dispose() }
         if (-not (Wait-TestOperation $script:Bg.Handle 120000)) { throw 'Duplicate scan timeout' }
         $uiClock=[Diagnostics.Stopwatch]::StartNew()
         Complete-Bg

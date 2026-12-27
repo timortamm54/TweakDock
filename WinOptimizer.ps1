@@ -1880,11 +1880,19 @@ namespace TweakDock {
         protected override void WndProc(ref Message m) {
             base.WndProc(ref m);
             // WM_PAINT or WM_PRINTCLIENT. Only paint visible native group rectangles.
-            if ((m.Msg!=15 && m.Msg!=0x318) || !IsHandleCreated || !ShowGroups || Groups.Count==0) return;
+            if ((m.Msg!=15 && m.Msg!=0x318) || !IsHandleCreated) return;
+            // Windows paints disabled empty list views with COLOR_BTNFACE. Keep
+            // the list disabled, but use the current palette below its header.
+            bool emptyBusy=!Enabled && Items.Count==0;
+            if (!emptyBusy && (!ShowGroups || Groups.Count==0)) return;
             using(var gr=m.WParam==IntPtr.Zero ? CreateGraphics() : Graphics.FromHdc(m.WParam))
             using(var brush=new SolidBrush(BackColor)) {
                 int top=Font.Height+4;
                 gr.SetClip(new Rectangle(0,top,ClientSize.Width,Math.Max(0,ClientSize.Height-top)));
+                if (emptyBusy) {
+                    gr.FillRectangle(brush,ClientRectangle);
+                    return;
+                }
                 // The native control may prepend a default group. Read the actual
                 // caption by native index rather than pairing it with Groups[i].
                 IntPtr buffer=Marshal.AllocHGlobal(1024);

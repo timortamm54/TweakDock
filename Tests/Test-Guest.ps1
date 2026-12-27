@@ -350,11 +350,35 @@ try {
         $_.RecordId -gt $firstRecord -and $_.Id -in 1000,1001,1002,1026 -and
         $_.ProviderName -in 'Application Error','Windows Error Reporting','Application Hang','.NET Runtime'
     })
+    # An offline Windows guest can requeue the very same WER report at
+    # every boot. Only classify a repeat if its GUID and full queue path
+    # were already logged before the test. Unknown formats still fail.
+    $newEvents=0
     foreach ($event in $events) {
+        $replay=$false
+        if ($event.Id -eq 1001 -and $event.ProviderName -eq 'Windows Error Reporting' -and
+            $event.Message -match '(?im)^[^\r\n]*\\ReportQueue\\[a-z0-9._-]+_([0-9a-f-]{36})\s*$') {
+            $queuePath=$Matches[0].Trim()
+            $reportId=$Matches[1]
+            $guid=[guid]::Empty
+            if ([guid]::TryParseExact($reportId,'D',[ref]$guid) -and $guid -ne [guid]::Empty -and
+                $event.Message.Contains("Report Id: $reportId")) {
+                $prior=Get-WinEvent -LogName Application -MaxEvents 64 -FilterXPath "*[System[(EventID=1001) and (EventRecordID <= $firstRecord)]]" -ErrorAction Stop
+                foreach ($old in $prior) {
+                    if ($old.ProviderName -eq $event.ProviderName -and $old.Message.Contains($queuePath) -and
+                        $old.Message.Contains("Report Id: $reportId")) {
+                        Report-Guest "Repeated WER $reportId #$($event.RecordId) also present before baseline #$($old.RecordId)"
+                        $replay=$true
+                        break
+                    }
+                }
+            }
+        }
+        if (!$replay) { $newEvents++ }
         $summary=($event.Message -split '\r?\n' | Where-Object { $_ } | Select-Object -First 8) -join ' '
         Report-Guest ("EVENT {0:s} #{1} {2} {3} {4}" -f $event.TimeCreated,$event.RecordId,$event.ProviderName,$event.Id,$summary)
     }
-    Assert-Guest ($events.Count -eq 0) 'No Application Error, Hang, WER or .NET crash events'
+    Assert-Guest ($newEvents -eq 0) 'No new Application Error, Hang, WER or .NET crash events'
 } finally {
     if ($script:BgRs) { $script:BgRs.Dispose() }
     if (Test-Path -LiteralPath $script:LogFile) {Report-Guest ('Last actions: ' + ((Get-Content $script:LogFile -Tail 4) -join ' '))}
