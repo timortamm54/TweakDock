@@ -1967,8 +1967,9 @@ $script:BgFuncNames = @(
 )
 
 function Set-BusyUi([bool]$on, [string]$title = '') {
-    $script:content.Enabled = -not $on
-    $script:side.Enabled = -not $on
+    # Keep headings and branding legible while Windows disables the interactive surfaces.
+    foreach ($page in $script:Pages) { $page.Enabled = -not $on }
+    $script:menu.Enabled = -not $on
     $script:prog.Visible = $on
     $script:btnCancel.Visible = $on
     $script:btnCancel.Enabled = $on
@@ -4004,10 +4005,23 @@ function Remove-LargeSelected {
     Start-Recycle $sel $false
 }
 
+function Clear-DuplicateResults {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $script:FillingDuplicates=$true
+    $lvD.BeginUpdate()
+    try {
+        $lvD.Items.Clear()
+        $lvD.Groups.Clear()
+    } finally {
+        try { $lvD.EndUpdate() } finally { $script:FillingDuplicates=$false }
+    }
+    if ($UiTest) { Write-Log "QA clearMs=$($clock.ElapsedMilliseconds)" }
+}
+
 function Invoke-DupSearch {
     $root = $txtDup.Text.Trim()
     if (Test-Protected $root) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
-    $lvD.Items.Clear(); $lvD.Groups.Clear()
+    Clear-DuplicateResults
     $lblDupStat.Text = ''
     Write-Log ('⟦DuplicateSearch⟧' + $root)
     Start-Bg -Title '⟦SearchingForDuplicates⟧' -Data @{ Root = $root; Min = [long]($nudDup.Value * 1MB) } -Work {
@@ -4097,8 +4111,7 @@ function Step-DuplicateDisplay {
     $script:dupTimer.Stop()
     $script:DupRender = $null
     if ($script:Sync.Cancel) {
-        $lvD.Items.Clear()
-        $lvD.Groups.Clear()
+        Clear-DuplicateResults
         Write-Log '⟦Cancelled⟧'
     } else {
         $script:Sync.DupRenderMs = $state.Clock.ElapsedMilliseconds

@@ -26,6 +26,7 @@ function Test-UiScenarios {
             }
         }
         Invoke-DupSearch
+        if (!$hdrTitle.Enabled -or !$hdrSub.Enabled -or !$brandTitle.Enabled -or $menu.Enabled -or $pgDup.Enabled) {throw 'Busy UI state'}
         if (-not (Wait-TestOperation $script:Bg.Handle 120000)) { throw 'Duplicate scan timeout' }
         $uiClock=[Diagnostics.Stopwatch]::StartNew()
         Complete-Bg
@@ -55,7 +56,9 @@ function Test-UiScenarios {
         }
         Write-Log "QA language roundtripMs=$($uiClock.ElapsedMilliseconds) checked=$($lvD.CheckedItems.Count)"
         if ($lvD.CheckedItems.Count -ne $count-191 -or $first -ne $lvD.Items[0] -or $first.Checked -or $lvD.Groups[0].Header -notlike 'Group 1*') { throw 'Duplicate selection lost' }
+        $verified=0
         foreach ($g in $lvD.Groups) {
+            if ((++$verified % 16) -eq 0) { [Windows.Forms.Application]::DoEvents() }
             if ($g.Items.Count -lt 2 -or $g.Items[0].Group -ne $g -or $g.Items[0].Checked) { throw "Group membership lost $($g.Header) count=$($g.Items.Count) first=$($g.Items[0].Checked)" }
         }
     }
