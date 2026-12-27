@@ -1,6 +1,7 @@
 ﻿# Windows PowerShell 5.1. Run only on a fresh snapshot of the isolated VirtualBox guest.
 [CmdletBinding()]
-param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck)
+param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck,[switch]$OnlyUI,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedExeSha256)
 $ErrorActionPreference = 'Stop'
 if (-not $RunOnDisposableGuest -or $env:COMPUTERNAME -notin 'WOLAB10','WOLAB11' -or
     $env:USERNAME -ne 'LabTester' -or (Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*' -or
@@ -39,12 +40,50 @@ Report-Guest "$($osInfo.Caption) $($osInfo.Version) PowerShell $($PSVersionTable
 $exe = Join-Path $runFolder 'WinOptimizer.exe'
 Copy-Item -LiteralPath (Join-Path $project 'WinOptimizer.exe') -Destination $exe
 Report-Guest ("EXE SHA256 " + (Get-FileHash $exe).Hash)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class LabDpiProbe {
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr answer);
+}
+"@
+if ($ReleaseCheck -and !$ExpectedExeSha256) {throw 'ExpectedExeSha256 is required for a release check'}
+if (($ExpectedExeSha256 -and (Get-FileHash $exe).Hash -ne $ExpectedExeSha256) -or @(Get-ChildItem $runFolder -Filter '*.ps1').Count) {throw 'Expected standalone candidate'}
 $check = Start-Process -FilePath $exe -WorkingDirectory $runFolder -ArgumentList $(if ($ReleaseCheck) {'-UiTest'} else {'-SmokeTest'}) -PassThru
 try {
-    if (-not $check.WaitForExit(480000)) { throw 'Standalone EXE timed out' }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $samples=0
+    $peak=0
+    $stalls=0
+    $dpi=0
+    $maxAt=0
+    while(!$check.WaitForExit(250)) {
+        if ($clock.Elapsed.TotalSeconds -ge 480) { throw 'Standalone EXE timed out' }
+        $check.Refresh()
+        if ($check.HasExited) {break}
+        $h=$check.MainWindowHandle
+        if (!$h.ToInt64()) {continue}
+        if (!$dpi) {
+            $dpi=[LabDpiProbe]::GetDpiForWindow($h)
+            Report-Guest "Window DPI $dpi"
+        }
+        $answer=[IntPtr]::Zero
+        $start=$clock.ElapsedMilliseconds
+        $result=[LabDpiProbe]::SendMessageTimeout($h,0,[IntPtr]::Zero,[IntPtr]::Zero,2,4500,[ref]$answer)
+        $elapsed=$clock.ElapsedMilliseconds-$start
+        if (!$result.ToInt64() -and !$check.HasExited) {$stalls++; Report-Guest "No response at ms=$start duration=$elapsed"}
+        if ($elapsed -gt $peak) { $peak=$elapsed; $maxAt=$start }
+        $samples++
+    }
+    Report-Guest "UI samples=$samples peakMs=$peak peakAtMs=$maxAt timeouts=$stalls dpi=$dpi"
+
     if ($check.ExitCode -ne 17) {
+        Report-Guest ('EXE exit='+$check.ExitCode)
         $errorDir = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($errorDir) { Report-Guest ((Get-Content (Join-Path $errorDir.FullName 'log.txt') -Tail 4) -join ' ') }
+        if ($errorDir) {
+            Get-Content (Join-Path $errorDir.FullName 'log.txt') | Where-Object {$_ -match ' QA '} | ForEach-Object {Report-Guest $_}
+            Report-Guest ((Get-Content (Join-Path $errorDir.FullName 'log.txt') -Tail 4) -join ' ') }
     }
     if ($ReleaseCheck) {
         $uiDir=Get-ChildItem $env:TEMP -Directory -Filter 'WinOptimizer-test-*' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -64,8 +103,10 @@ try {
         finally { [IO.File]::Replace($backup,$copy,$rejected) }
         Assert-Guest ((Get-FileHash $copy).Hash -eq $beforeHash) 'Temporary rollback'
     }
+    if ($ReleaseCheck) { Assert-Guest ($samples -gt 0 -and $dpi -in 96,144 -and !$stalls) 'Window DPI and responsiveness' }
     Assert-Guest ($check.ExitCode -eq 17) "Standalone EXE exit=$($check.ExitCode)"
 } finally { $check.Dispose() }
+
 
 . (Join-Path $project 'Core/Localization.ps1')
 . (Join-Path $project 'Core/TweakState.ps1')
@@ -143,6 +184,11 @@ function Test-GuestHealth($stage) {
         $p.Refresh()
         if ($p.HasExited -or $p.MainWindowHandle -eq [IntPtr]::Zero -or -not $p.Responding) { throw "$stage - app exited or unresponsive (PID $($p.Id))" }
     }
+    $service=Get-Service -Name NcbService -ErrorAction Stop
+    try {
+        if ($service.Status -notin 'Stopped','Running') { throw "$stage - NcbService $($service.Status)" }
+        Report-Guest "$stage NcbService=$($service.Status)"
+    } finally { $service.Dispose() }
     Report-Guest "PASS $stage Explorer=$shell, taskbar, folder, applications"
 }
 function Get-GuestFingerprint($t) {
@@ -208,7 +254,10 @@ try {
     $apps+=Wait-GuestWindow 'WinOptimizer'
     Start-Sleep 10
     Report-Guest ('Running: '+(($apps | ForEach-Object {"$($_.ProcessName)=$($_.Id)"}) -join ', '))
+    $normalDpi=[LabDpiProbe]::GetDpiForWindow($apps[-1].MainWindowHandle)
+    Assert-Guest ($normalDpi -eq $dpi) "Normal startup DPI $normalDpi"
     Test-GuestHealth 'Baseline'
+    if ($OnlyUI) {Start-Sleep 15; Test-GuestHealth 'UI final'; return}
     for ($i=0; $i -lt 90; $i++) {
         $waves=@(Get-ChildItem "$env:ProgramData\WinOptimizer\sounds-v2\*.wav" -ErrorAction SilentlyContinue)
         if ($waves.Count -eq 8) {break}
