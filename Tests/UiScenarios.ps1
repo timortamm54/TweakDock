@@ -38,6 +38,10 @@ function Test-UiScenarios {
         $data=$script:Sync
         Write-Log "QA rows=$($lvD.Items.Count) groups=$($lvD.Groups.Count) scanMs=$($data.DupScanMs) sortMs=$($data.DupSortMs) displayMs=$($data.DupRenderMs) ticks=$($data.DupTicks) peakMs=$($data.DupPeakMs) uiMs=$($uiClock.ElapsedMilliseconds)"
         if ($lvD.Items.Count -ne $count -or $lvD.Groups.Count -ne 191 -or $data.DupTicks -lt 2) { throw 'Incomplete duplicate results' }
+        $lvD.Refresh()
+        if (!$lvD.HeadersPainted) { throw 'No custom group captions' }
+        Write-Log "QA headers painted=$($lvD.HeadersPainted)"
+        Save-UiProbe $lvD "groups-$count"
         $first=$lvD.Items[0]
         $first.Selected=$true
         $first.Focused=$true
@@ -78,7 +82,12 @@ function Test-UiScenarios {
     Set-MenuSelected 0
     if (-not (Wait-TestOperation $script:Bg.Handle 60000)) { throw 'Home timeout' }
     Complete-Bg
+    $warning=New-OptimizerDialog 'test' 'Permanent'
+    try {
+        if ($warning.AcceptButton.DialogResult -ne 'Cancel' -or $warning.CancelButton -ne $warning.AcceptButton) {throw 'Expected safe default'}
+    } finally { $warning.Dispose() }
     Test-ReleaseBanner
+    Test-GuestFileActions
     foreach ($zoom in 1,1.5) {
         if ($zoom -gt 1) {
             $script:Scale *= $zoom
@@ -178,7 +187,7 @@ function Test-ReleaseBanner {
         Show-UpdateBanner
         $downloadBtn.PerformClick()
         if ($script:ManualPrompt -notlike '*⟦UpdateManual⟧*' -or
-            ($accept -and $script:ManualTarget -ne 'https://github.com/timortamm54/WinOptimizer/releases/tag/v1.2.0') -or
+            ($accept -and $script:ManualTarget -ne 'https://github.com/timortamm54/TweakDock/releases/tag/v1.2.0') -or
             (!$accept -and $script:ManualTarget)) {throw 'Manual update consent or URL'}
     }
     Write-Log 'QA manual URL and consent PASS (browser intercepted)'
@@ -221,4 +230,55 @@ function Test-LanguageMenu($lang,$zoom) {
         $choice.PerformClick()
         if ($languageMenu.Visible -or $script:UiOptions.Language -ne $lang) { throw 'Language click failed' }
     } finally { $languageMenu.Close(); $homeBody.AutoScrollPosition=[Drawing.Point]::Empty }
+}
+
+# Explicitly opted-in guest only. Use private fixtures, no user-selected paths.
+function Test-GuestFileActions {
+    if ($env:TWEAKDOCK_FIXTURES -ne '1') { return }
+    if (!$UiTest -or $env:USERNAME -ne 'LabTester' -or $env:COMPUTERNAME -notin 'WOLAB10','WOLAB11' -or
+        (Get-CimInstance Win32_ComputerSystem).Model -notlike '*VirtualBox*') { throw 'Expected isolated test guest' }
+    $folder=Join-Path $script:LogDir ('Remove-'+[guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($folder)
+    if (Test-Protected $folder) {throw 'Protected fixture'}
+    $data=[byte[]]::new(1MB)
+    $state=@{Cancel=$false}
+    foreach ($permanent in $false,$true) {
+        foreach ($duplicates in $false,$true) {
+            $id=[guid]::NewGuid().ToString('N')
+            $path=Join-Path $folder "$id-target.bin"
+            $keep=Join-Path $folder "$id-keep.bin"
+            [IO.File]::WriteAllBytes($path,$data)
+            if ($duplicates) { [IO.File]::WriteAllBytes($keep,$data) }
+            $entries=[WinOptimizer.FileSearch]::Scan($folder,1,0,$script:ProtectedRoots,$state)
+            $target=$entries | Where-Object FullName -eq $path
+            $retained=$entries | Where-Object FullName -eq $keep
+            if (!$target -or ($duplicates -and !$retained)) {throw 'Missing fixture'}
+            $hash=$null
+            if ($duplicates) {
+                $hash=[WinOptimizer.FileSearch]::Hash($target,0,$script:ProtectedRoots,$state)
+                $saved=$keep+'.saved'
+                [IO.File]::Move($keep,$saved)
+                try {
+                    $denied=$false
+                    try { [WinOptimizer.FileSearch]::Remove($target,$retained,$hash,$script:ProtectedRoots,$state,$permanent) } catch { $denied=$true }
+                    if (!$denied -or ![IO.File]::Exists($path)) {throw 'Missing keeper accepted'}
+                } finally { [IO.File]::Move($saved,$keep) }
+                $data[0]=1
+                [IO.File]::WriteAllBytes($keep,$data)
+                [IO.File]::SetLastWriteTimeUtc($keep,$retained.LastWriteTimeUtc)
+                $denied=$false
+                try { [WinOptimizer.FileSearch]::Remove($target,$retained,$hash,$script:ProtectedRoots,$state,$permanent) } catch { $denied=$true }
+                if (!$denied -or ![IO.File]::Exists($path)) {throw 'Changed keeper accepted'}
+                $data[0]=0
+                [IO.File]::WriteAllBytes($keep,$data)
+                [IO.File]::SetLastWriteTimeUtc($keep,$retained.LastWriteTimeUtc)
+            }
+            $before=[Native.Win]::QueryBin([IO.Path]::GetPathRoot($path))
+            [WinOptimizer.FileSearch]::Remove($target,$retained,$hash,$script:ProtectedRoots,$state,$permanent)
+            $after=[Native.Win]::QueryBin([IO.Path]::GetPathRoot($path))
+            if ([IO.File]::Exists($path) -or ($duplicates -and ![IO.File]::Exists($keep))) {throw 'File action failed'}
+            if ($after.Items-$before.Items -ne [int](!$permanent)) {throw 'Recycle bin count mismatch'}
+            Write-Log "QA removal permanent=$permanent duplicates=$duplicates PASS"
+        }
+    }
 }

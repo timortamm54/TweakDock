@@ -24,6 +24,17 @@ foreach ($hash in ('b'*64),$matching) {
     if (-not $rejected) {throw 'Invalid package accepted or unexpected error'}
 }
 Write-Output 'PASS current, old, new, draft, RC ordering, stable, spoofed asset, bad digest and invalid archive'
+foreach ($name in 'WinOptimizer','TweakDock') {
+    $candidate=New-TestRelease 'v1.2.0'
+    $base="https://github.com/timortamm54/$name/releases"
+    $candidate.html_url="$base/tag/v1.2.0"
+    $candidate.assets=@(@{name="$name-1.2.0.zip";browser_download_url="$base/download/v1.2.0/$name-1.2.0.zip";state='uploaded';size=9999;digest='sha256:'+('a'*64)})
+    $selected=Select-OptimizerRelease $candidate '1.1.0'
+    if ($selected.Page -cne $candidate.html_url -or !$selected.Asset) {throw "Rename $name"}
+    $candidate.html_url='https://invalid.example/tag/v1.2.0'
+    if (Select-OptimizerRelease $candidate '1.1.0') {throw 'Foreign release page'}
+}
+Write-Output 'PASS both repository names, page and asset validation'
 if ($Online) {
     $offer=Invoke-UpdateRequest '1.0.0-rc.1' $null
     if (-not $offer.Asset) {throw 'Expected RC archive'}

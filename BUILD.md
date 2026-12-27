@@ -1,4 +1,4 @@
-# Сборка WinOptimizer 1.1
+# Сборка TweakDock 1.1
 
 Запускайте сборку из доверенной папки проекта в интерактивном сеансе Windows с доступом к рабочему столу. Используйте 64-разрядный Windows PowerShell 5.1 (`powershell.exe`), Windows Forms, .NET Framework и [PS2EXE](https://github.com/MScholtes/PS2EXE) 1.0.18. PowerShell 7 не используется. Закройте прошлый EXE, если собираете поверх него.
 
@@ -23,7 +23,7 @@ powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\Build-Exe.ps1"
 По умолчанию результат записывается рядом с `Build-Exe.ps1`. Для другого расположения используйте отдельное имя файла.
 
 ```powershell
-powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\Build-Exe.ps1" -Out ".\Моя сборка\WinOptimizer.exe"
+powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\Build-Exe.ps1" -Out ".\Моя сборка\TweakDock.exe"
 ```
 
 Скрипт встраивает модули исходного кода и сценарий интерфейса, оба словаря и C# в промежуточный PS1. После синтаксической проверки компилятор создаёт оконный EXE с параметрами `-STA -noConsole -requireAdmin -supportOS -DPIAware`. Временная папка содержит пробел и кириллицу.
@@ -33,8 +33,8 @@ powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File ".\Build-Exe.ps1" -
 Успех требует выхода тестового процесса с кодом **17** в пределах 420 секунд. Это специальный код самопроверки. Сама сборка должна завершиться с кодом **0** и строкой `Verified`. Только после самопроверки заменяется предыдущий EXE. Проверьте размер, версию и контрольную сумму нового файла.
 
 ```powershell
-Get-Item .\WinOptimizer.exe | Select-Object Length,VersionInfo
-Get-FileHash .\WinOptimizer.exe -Algorithm SHA256
+Get-Item .\TweakDock.exe | Select-Object Length,VersionInfo
+Get-FileHash .\TweakDock.exe -Algorithm SHA256
 ```
 
 ## Проверка окна и поиска без изменения системы
@@ -42,7 +42,7 @@ Get-FileHash .\WinOptimizer.exe -Algorithm SHA256
 В тестовой ВМ запустите в Windows PowerShell из каталога сборки
 
 ```powershell
-$exe = Join-Path $PWD 'WinOptimizer.exe'
+$exe = Join-Path $PWD 'TweakDock.exe'
 $run = Start-Process -FilePath $exe -ArgumentList '-UiTest' -PassThru -Wait
 $run.ExitCode
 $dir = Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'WinOptimizer-test-*' |
@@ -63,4 +63,4 @@ Get-Content -LiteralPath (Join-Path $dir.FullName 'log.txt') -Encoding UTF8
 
 ## Сборка для испытаний в ВМ
 
-Параметр `-StageForGuest -Out .\staging\WinOptimizer.unverified.exe` создаёт новый непроверенный файл для отдельной ВМ. Он не запускает программу на основном ПК, не заменяет прошлую сборку и не выдаёт отметку Verified. Для испытания скопируйте этот файл под именем WinOptimizer.exe в тестовый ZIP, проверьте хеш при переносе и выполните `-UiTest` и обычный запуск в гостевой Windows. Сохраните результаты вместе с хешем EXE. Встроенный запрос прав администратора действует и в этой сборке.
+Параметр `-StageForGuest -Out .\staging\TweakDock.unverified.exe` создаёт новый непроверенный файл для отдельной ВМ. Он не запускает программу на основном ПК, не заменяет прошлую сборку и не выдаёт отметку Verified. Для испытания скопируйте этот файл под именем TweakDock.exe в тестовый ZIP, проверьте хеш при переносе и выполните `-UiTest` и обычный запуск в гостевой Windows. Сохраните результаты вместе с хешем EXE. Встроенный запрос прав администратора действует и в этой сборке.

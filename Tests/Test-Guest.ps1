@@ -1,6 +1,7 @@
 ﻿# Windows PowerShell 5.1. Run only on a fresh snapshot of the isolated VirtualBox guest.
 [CmdletBinding()]
 param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck,[switch]$OnlyUI,
+    [ValidateSet('Normal','Prepare','Restore')][string]$RebootStage='Normal',
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedExeSha256)
 $ErrorActionPreference = 'Stop'
 if (-not $RunOnDisposableGuest -or $env:COMPUTERNAME -notin 'WOLAB10','WOLAB11' -or
@@ -37,8 +38,8 @@ function Assert-Guest($result,[string]$name) {
 $osInfo = Get-CimInstance Win32_OperatingSystem
 Report-Guest "Application log baseline #$firstRecord"
 Report-Guest "$($osInfo.Caption) $($osInfo.Version) PowerShell $($PSVersionTable.PSVersion)"
-$exe = Join-Path $runFolder 'WinOptimizer.exe'
-Copy-Item -LiteralPath (Join-Path $project 'WinOptimizer.exe') -Destination $exe
+$exe = Join-Path $runFolder 'TweakDock.exe'
+Copy-Item -LiteralPath (Join-Path $project 'TweakDock.exe') -Destination $exe
 Report-Guest ("EXE SHA256 " + (Get-FileHash $exe).Hash)
 Add-Type -TypeDefinition @"
 using System;
@@ -50,7 +51,10 @@ public static class LabDpiProbe {
 "@
 if ($ReleaseCheck -and !$ExpectedExeSha256) {throw 'ExpectedExeSha256 is required for a release check'}
 if (($ExpectedExeSha256 -and (Get-FileHash $exe).Hash -ne $ExpectedExeSha256) -or @(Get-ChildItem $runFolder -Filter '*.ps1').Count) {throw 'Expected standalone candidate'}
+if ($RebootStage -eq 'Normal') {
+$env:TWEAKDOCK_FIXTURES='1'
 $check = Start-Process -FilePath $exe -WorkingDirectory $runFolder -ArgumentList $(if ($ReleaseCheck) {'-UiTest'} else {'-SmokeTest'}) -PassThru
+$env:TWEAKDOCK_FIXTURES=$null
 try {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $samples=0
@@ -90,6 +94,7 @@ try {
         $qa=@(Get-Content (Join-Path $uiDir.FullName 'log.txt') | Where-Object {$_ -match ' QA '})
         foreach ($line in $qa) {Report-Guest $line}
         Assert-Guest ($qa.Count -ge 14) 'UI evidence'
+        Assert-Guest (@($qa -match 'QA removal .* PASS').Count -eq 4) 'File actions'
         # Stress the replacement primitive only on disposable copies. No installer is shipped.
         $copy=Join-Path $runFolder 'test-copy.bin'
         $incoming=Join-Path $runFolder 'test-incoming.bin'
@@ -106,6 +111,7 @@ try {
     if ($ReleaseCheck) { Assert-Guest ($samples -gt 0 -and $dpi -in 96,144 -and !$stalls) 'Window DPI and responsiveness' }
     Assert-Guest ($check.ExitCode -eq 17) "Standalone EXE exit=$($check.ExitCode)"
 } finally { $check.Dispose() }
+}
 
 
 . (Join-Path $project 'Core/Localization.ps1')
@@ -127,7 +133,7 @@ $workerList=$ast.Find({param($node) $node -is [Management.Automation.Language.As
 . ([scriptblock]::Create($workerList.Extent.Text))
 $script:ProtectedRoots=@($env:windir,$env:ProgramFiles,$env:ProgramData)
 $journal = Read-TweakJournal
-if ($journal.Pending -or $journal.Last.Count -or $journal.Baseline.Count) { throw 'Expected an empty tweak journal. Restore the VM snapshot.' }
+if ($RebootStage -ne 'Restore' -and ($journal.Pending -or $journal.Last.Count -or $journal.Baseline.Count)) { throw 'Expected an empty tweak journal. Restore the VM snapshot.' }
 $catalog = @(foreach ($t in $script:Tweaks) { ConvertTo-PlainTweak $t })
 $byId=@{}
 foreach ($t in $catalog) { $byId[$t.Id]=$t }
@@ -251,11 +257,11 @@ try {
     Start-Process "$env:windir\System32\notepad.exe"
     $apps+=Wait-GuestWindow 'Notepad'
     Start-Process -FilePath $exe -WorkingDirectory $runFolder
-    $apps+=Wait-GuestWindow 'WinOptimizer'
+    $apps+=Wait-GuestWindow 'TweakDock'
     Start-Sleep 10
     Report-Guest ('Running: '+(($apps | ForEach-Object {"$($_.ProcessName)=$($_.Id)"}) -join ', '))
     $normalDpi=[LabDpiProbe]::GetDpiForWindow($apps[-1].MainWindowHandle)
-    Assert-Guest ($normalDpi -eq $dpi) "Normal startup DPI $normalDpi"
+    Assert-Guest ($RebootStage -ne 'Normal' -or $normalDpi -eq $dpi) "Normal startup DPI $normalDpi"
     Test-GuestHealth 'Baseline'
     if ($OnlyUI) {Start-Sleep 15; Test-GuestHealth 'UI final'; return}
     for ($i=0; $i -lt 90; $i++) {
@@ -278,17 +284,58 @@ try {
         try { Assert-TweakCompatible @{T=$t;Enable=$true} } catch { $blocked=$_.Exception.Message.Contains('⟦NoDependents⟧') }
         Assert-Guest $blocked "$svc protected"
     }
-    Test-GuestRoundTrip 'Explorer' @('fileext','launchto','menudelay','taskview','searchbox')
-    if ($script:WindowsBuild -ge 22000) {
-        Test-GuestRoundTrip 'Windows11' @('taskleft','compact','endtask')
-        Test-GuestRoundTrip 'ContextMenu' @('ctxmenu')
-    }
-    if ($IncludeSystemProfile) {
-        $safe=@($script:Tweaks | Where-Object Level -eq 1 | ForEach-Object Id)
-        Test-GuestRoundTrip 'SafeProfile' $safe
-        Test-GuestRoundTrip 'DiagTrack' @('diagtrack')
-        Test-GuestRoundTrip 'TelemetryTasks' @('teltasks')
-        Test-GuestRoundTrip 'PowerPlan' @('power')
+    if ($RebootStage -eq 'Normal') {
+        Test-GuestRoundTrip 'Explorer' @('fileext','launchto','menudelay','taskview','searchbox')
+        if ($script:WindowsBuild -ge 22000) {
+            Test-GuestRoundTrip 'Windows11' @('taskleft','compact','endtask')
+            Test-GuestRoundTrip 'ContextMenu' @('ctxmenu')
+        }
+        if ($IncludeSystemProfile) {
+            $safe=@($script:Tweaks | Where-Object Level -eq 1 | ForEach-Object Id)
+            Test-GuestRoundTrip 'SafeProfile' $safe
+            Test-GuestRoundTrip 'DiagTrack' @('diagtrack')
+            Test-GuestRoundTrip 'TelemetryTasks' @('teltasks')
+            Test-GuestRoundTrip 'PowerPlan' @('power')
+        }
+    } else {
+        $ids=@('fileext','launchto','menudelay','taskview','searchbox')
+        if ($script:WindowsBuild -ge 22000) { $ids+=@('taskleft','compact','endtask','ctxmenu') }
+        $record=Join-Path $env:LOCALAPPDATA ('TweakDock-boot-'+$ExpectedExeSha256+'.json')
+        if ($RebootStage -eq 'Prepare') {
+            $saved=@{Boot=$osInfo.LastBootUpTime.Ticks;First=$firstRecord;Before=@{}}
+            $changes=@(foreach($id in $ids) {
+                $t=$byId[$id]
+                if (!$t.Items -or @($t.Items | Where-Object { $_[0] -notlike 'HKCU:\*' }).Count -or (Test-Tweak $t -Strict)) {throw "Unexpected baseline $id"}
+                $saved.Before[$id]=Get-GuestFingerprint $t
+                @{T=$t;Enable=$true}
+            })
+            $saved | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $record -Encoding UTF8
+            try {
+                Invoke-GuestBatch $changes $false
+                foreach ($id in $ids) {if (!(Test-Tweak $byId[$id] -Strict)) {throw "Apply failed $id"}}
+                Test-GuestHealth 'Before restart'
+                Report-Guest "Ready for manual guest restart $($ids.Count) settings"
+            } catch {
+                if ((Read-TweakJournal).Last.Count) { Invoke-GuestBatch $null $true }
+                throw
+            }
+            return
+        }
+        $saved=Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+        $firstRecord=[long]$saved.First
+        if (($journal.Last.Before.Id -join ',') -ne ($ids -join ',')) {throw 'Unexpected undo journal'}
+        $missed=@()
+        try {
+            if ($osInfo.LastBootUpTime.Ticks -eq $saved.Boot) { $missed+='no restart' }
+            foreach ($id in $ids) {if (!(Test-Tweak $byId[$id] -Strict)) { $missed+=$id }}
+            Test-GuestHealth 'After restart'
+        } finally { Invoke-GuestBatch $null $true }
+        foreach ($id in $ids) {
+            if ($saved.Before.$id -cne (Get-GuestFingerprint $byId[$id])) { throw "Restore mismatch $id" }
+        }
+        Assert-Guest (!(Read-TweakJournal).Last.Count) "Restored $($ids.Count) after restart"
+        Test-GuestHealth 'After undo'
+        if ($missed.Count) {Report-Guest "FAIL reboot persistence $missed"}
     }
     Start-Sleep 15
     Test-GuestHealth 'Final'
