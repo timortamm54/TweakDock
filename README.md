@@ -9,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0.zip"><strong>Скачать ZIP · v1.1.0</strong></a> &nbsp; · &nbsp;
   <a href="https://github.com/timortamm54/TweakDock/releases/latest">Последний релиз</a> &nbsp; · &nbsp;
+  <a href="https://github.com/timortamm54/TweakDock/releases/tag/v1.1.0#:~:text=%D0%A7%D1%82%D0%BE%20%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE"><strong>Что проверено и ограничения</strong></a> &nbsp; · &nbsp;
   <a href="#english">English</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT</a>
 </p>
