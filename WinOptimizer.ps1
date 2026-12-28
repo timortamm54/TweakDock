@@ -3090,9 +3090,16 @@ foreach ($code in 'ru','en') {
         $languageMenu.Close()
         Set-UiLanguage $sender.Tag.Code
         [void]$languageBox.Focus()
+        # The translated cards above this row may now be taller.
+        $homeBody.ScrollControlIntoView($fxRow)
+    })
+    $choice.Add_PreviewKeyDown({
+        param($sender,$e)
+        if ($e.KeyCode -eq 'Enter') { $e.IsInputKey=$true }
     })
     $choice.Add_KeyDown({
         param($sender,$e)
+        if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress=$true; $sender.PerformClick(); return }
         if ($e.KeyCode -in 'Up','Down') {
             [void]$languagePanel.Controls[1-$sender.TabIndex].Focus()
             $e.SuppressKeyPress=$true
@@ -3124,6 +3131,7 @@ function Update-LanguagePicker {
     $languageBox.AccessibleName=Get-UiText '⟦LanguageSetting⟧'
 }
 function Show-LanguagePicker {
+    $homeBody.ScrollControlIntoView($fxRow)
     Update-LanguagePicker
     $languageMenu.Show($languageBox,[Drawing.Point]::new(0,$languageBox.Height),'BelowRight')
     [void]$languagePanel.Controls[(@('ru','en').IndexOf($script:UiOptions.Language))].Focus()
@@ -3131,7 +3139,7 @@ function Show-LanguagePicker {
 $languageBox.Add_Click({Show-LanguagePicker})
 $languageBox.Add_KeyDown({
     param($sender,$e)
-    if ($e.KeyCode -in 'F4','Down') { Show-LanguagePicker; $e.SuppressKeyPress=$true }
+    if (!$e.Alt -and $e.KeyCode -in 'F4','Down') { Show-LanguagePicker; $e.SuppressKeyPress=$true }
 })
 $fxRow.Controls.Add($languageBox)
 $fxRow.Controls.AddRange(@($lblFx, $lblAnim, $swAnim, $lblSnd, $swSnd))

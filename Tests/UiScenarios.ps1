@@ -152,8 +152,8 @@ function Test-UiScenarios {
                     }
                 }
                 if ($heroSub.Bottom -gt $btnHero.Top) { throw 'Home overlap' }
+                Test-LanguageMenu $lang $zoom
                 if ($w -eq 920) {
-                    Test-LanguageMenu $lang $zoom
                     $dlg=New-OptimizerDialog ('⟦ReviewTheSafeProfileAndCreate⟧ ' * 100) 'Question'
                     try {
                         $dlg.Show($form)
@@ -217,6 +217,12 @@ function Test-ReleaseBanner {
     Write-Log 'QA banner, defer, offline PASS'
     Write-Log 'QA malformed ZIP PASS'
 }
+function Assert-LanguageVisible {
+    [Windows.Forms.Application]::DoEvents()
+    $viewport=$homeBody.RectangleToScreen($homeBody.ClientRectangle)
+    $picker=$fxRow.RectangleToScreen($languageBox.Bounds)
+    if (!$viewport.Contains($picker)) { throw "Language switch clipped $picker in $viewport" }
+}
 function Test-LanguageMenu($lang,$zoom) {
     $homeBody.ScrollControlIntoView($fxRow)
     $languageBox.PerformClick()
@@ -235,9 +241,12 @@ function Test-LanguageMenu($lang,$zoom) {
         if ($choice.Tag.Kind -ne 'primary') {throw 'Active language'}
         $other=$languagePanel.Controls[1-$choice.TabIndex]
         $other.PerformClick()
+        Assert-LanguageVisible
         if ($script:UiOptions.Language -eq $lang -or $languageMenu.Visible) {throw 'Language did not switch'}
         Show-LanguagePicker
         $choice.PerformClick()
+        Assert-LanguageVisible
+        Write-Log "QA picker viewport $lang zoom=$zoom width=$($form.Width) PASS"
         if ($languageMenu.Visible -or $script:UiOptions.Language -ne $lang) { throw 'Language click failed' }
     } finally { $languageMenu.Close(); $homeBody.AutoScrollPosition=[Drawing.Point]::Empty }
 }
