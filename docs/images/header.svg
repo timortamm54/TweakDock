@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="202" viewBox="0 0 1100 202" role="img" aria-labelledby="title">
+  <title id="title">TweakDock — Настройка и диагностика Windows 10 и 11</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35">
+      <stop stop-color="#101923"/><stop offset=".52" stop-color="#101b24"/><stop offset="1" stop-color="#0b3031"/>
+    </linearGradient>
+    <linearGradient id="ink">
+      <stop stop-color="#26d2b4" stop-opacity="0"/><stop offset=".52" stop-color="#26d2b4" stop-opacity=".75"/><stop offset="1" stop-color="#64f4d0"/>
+    </linearGradient>
+    <linearGradient id="fill" x2="0" y2="1">
+      <stop stop-color="#2ee0b6" stop-opacity=".20"/><stop offset="1" stop-color="#2ee0b6" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#61ddc8" stroke-opacity=".13"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1100" height="202" rx="22"/></clipPath>
+    <path id="signal" d="M590 139H674L709 112L747 127L784 88L817 110L862 62L906 102L951 83L985 92L1030 46L1120 37"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1100" height="202" fill="url(#bg)"/>
+    <g transform="translate(165 0) scale(.85 1)">
+    <path fill="url(#grid)" d="M668 0H1100V202H668z"/>
+    <path fill="url(#fill)" d="M674 139L709 112L747 127L784 88L817 110L862 62L906 102L951 83L985 92L1030 46L1120 37V202H674Z"/>
+    <use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#signal" fill="none" stroke="url(#ink)" stroke-width="4" stroke-linejoin="round"/>
+    <circle cx="1030" cy="46" r="15" fill="#33e6bb" opacity=".19"/>
+    <circle cx="1030" cy="46" r="7" stroke="#baffef" stroke-width="2.5" fill="#20c8aa"/>
+    </g>
+    <g transform="translate(44 43) scale(1.75)">
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#25d0b1"/>
+      <path d="M36 8L16 36H29L24 56L48 26H34Z" fill="#07211e"/>
+    </g>
+    <g font-family="Segoe UI,Arial,sans-serif">
+      <text x="185" y="102" font-size="68" letter-spacing="-2" font-weight="700" fill="#eff7fc">TweakDock</text>
+      <text x="188" y="144" font-size="24" fill="#b9d1db">Настройка и диагностика Windows 10 и 11</text>
+    </g>
+  </g>
+</svg>

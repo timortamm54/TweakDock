@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="348" height="54" viewBox="0 0 348 54" role="img" aria-label="Скачать последнюю версию">
+  <rect x="1" y="1" width="346" height="52" rx="12" fill="#25d0b1"/>
+  <g fill="none" stroke="#06221f" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3">
+    <path d="M34 15V31M27 24L34 31L41 24M23 32V38H45V32"/>
+  </g>
+  <text x="58" y="33.5" font-size="19" font-weight="600" font-family="Segoe UI,Arial,sans-serif" fill="#06221f">Скачать последнюю версию</text>
+</svg>
