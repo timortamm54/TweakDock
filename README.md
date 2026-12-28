@@ -57,7 +57,7 @@
 
 ## Исходники и документация
 
-Для версии **1.1.0** используйте [исходники по тегу](https://github.com/timortamm54/TweakDock/tree/v1.1.0) или [архив исходников](https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0-source.zip). В `main` пока остаётся код версии 1.0.
+Для версии **1.1.0** используйте [исходники по тегу](https://github.com/timortamm54/TweakDock/tree/v1.1.0) или [архив исходников](https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0-source.zip).
 
 Для запуска из исходников распакуйте весь архив и откройте `Run_Optimizer.bat`. Требуется Windows PowerShell 5.1.
 

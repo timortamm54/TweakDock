@@ -1,0 +1,14 @@
+2026-12-27T02:05:00  QA rows=382 groups=191 scanMs=489 sortMs=1 displayMs=1584 ticks=30 peakMs=62 uiMs=1999
+2026-12-27T02:05:01  QA language roundtripMs=1605 checked=191
+2026-12-27T02:05:10  QA rows=1582 groups=191 scanMs=1737 sortMs=1 displayMs=5490 ticks=89 peakMs=74 uiMs=5934
+2026-12-27T02:05:13  QA language roundtripMs=3294 checked=1391
+2026-12-27T02:05:15  QA cancel PASS
+2026-12-27T02:05:17  QA banner, defer, offline PASS
+2026-12-27T02:05:19  QA layout ru zoom=1 width=920 columns=1 PASS
+2026-12-27T02:05:20  QA layout en zoom=1 width=920 columns=1 PASS
+2026-12-27T02:05:21  QA layout ru zoom=1 width=1180 columns=3 PASS
+2026-12-27T02:05:22  QA layout en zoom=1 width=1180 columns=3 PASS
+2026-12-27T02:05:24  QA layout ru zoom=1.5 width=920 columns=1 PASS
+2026-12-27T02:05:25  QA layout en zoom=1.5 width=920 columns=1 PASS
+2026-12-27T02:05:26  QA layout ru zoom=1.5 width=1180 columns=1 PASS
+2026-12-27T02:05:27  QA layout en zoom=1.5 width=1180 columns=1 PASS
