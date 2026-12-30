@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="TweakDock — диагностика, поиск крупных файлов и дубликатов, настройка и откат параметров Windows."><meta name="color-scheme" content="dark"><title>TweakDock — настройка и диагностика Windows</title>
+<style>
+:root{color-scheme:dark;--bg:#101413;--fg:#f0f5f1;--sub:#afc0b7;--line:#35443b;--green:#a4e7ba;--radius:1.15rem}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:1rem/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}a{color:var(--green);text-underline-offset:.2em}a:focus-visible,summary:focus-visible{outline:2px solid #c6ffda;outline-offset:5px;border-radius:.2em}summary{cursor:pointer}.shell{width:min(81rem,calc(100% - 3.5rem));margin:auto}.skip{position:absolute;top:.5rem;left:.5rem;padding:.5rem;background:var(--bg);transform:translateY(-200%)}.skip:focus{transform:none}
+header{border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1.2rem 0}.brand{font-size:1.2rem;font-weight:720;letter-spacing:-.03em;color:var(--fg);text-decoration:none}nav{display:flex;gap:1.6rem;flex-wrap:wrap}nav a{font-size:.94rem;color:var(--sub);text-decoration:none}nav a:hover,footer a:hover{text-decoration:underline;color:var(--fg)}
+.hero{display:grid;grid-template-columns: minmax(20rem, .78fr) minmax(0,1.22fr);gap:clamp(2rem,4vw,4.7rem);align-items:center;padding:clamp(4rem,8vw,8rem) 0 4.5rem}.hero h1{font-size:clamp(3.35rem,6.1vw,6.15rem);line-height:1;letter-spacing:-.075em;margin:0 0 1.4rem}.strap{font-size:clamp(1.3rem,2.1vw,1.95rem);font-weight:620;line-height:1.26;letter-spacing:-.029em;margin:0 0 1.15rem}.lede{color:var(--sub);max-width:37ch;margin:0 0 1.65rem}.button{display:inline-flex;align-items:center;justify-content:center;min-height:3.1rem;padding:.65rem 1.12rem;background:var(--green);color:#15281d;border-radius:.58rem;text-decoration:none;font-weight:720}.button:hover{background:#c1f5d0}.version{margin:.65rem 0 0;color:var(--sub);font-size:.91rem}
+figure{margin:0;position:relative;isolation:isolate;min-width:0}figure::before{content:"";position:absolute;inset:-1.6rem -1.2rem -1.9rem;z-index:-1;background:radial-gradient(ellipse at 60% 48%,#23754878 0%,#1f573f45 42%,transparent 73%);filter:blur(1rem);pointer-events:none}.glass{padding:clamp(.45rem,1vw,.85rem);background:linear-gradient(160deg,#65867830,#293f3655);border:1px solid #6b8d7b85;border-radius:var(--radius);box-shadow:0 1.2rem 3.5rem #0005}.glass img{width:100%;height:auto;display:block;border-radius:.65rem}figcaption{color:var(--sub);padding:.55rem .3rem .05rem;font-size:.85rem}
+.tests{border-top:1px solid var(--line);padding:2.55rem 0 3.4rem}.head{display:flex;align-items:baseline;justify-content:space-between;gap:1rem;flex-wrap:wrap}h2{font-size:clamp(1.9rem,3.8vw,3rem);line-height:1.13;letter-spacing:-.045em;margin:0 0 .45rem}.tests p{color:var(--sub);margin:.5rem 0 1.25rem}.table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{text-align:left;vertical-align:top;padding:.85rem .75rem .85rem 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}thead th{font-size:.89rem;font-weight:650;color:var(--sub)}.os{width:27%}.rollback{width:20%}.meta{display:block;color:var(--sub);font-size:.88rem;font-weight:400}.limits{margin-top:1.5rem;border-left:2px solid #739a82;padding:.1rem 1rem}.limits summary{font-weight:680}.limits p{margin:.65rem 0 .4rem}footer{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:1.25rem 0 1.6rem;border-top:1px solid var(--line);color:var(--sub);font-size:.9rem}
+@media(max-width:850px){.hero{grid-template-columns:1fr;padding:3rem 0;gap:2.3rem}.lede{max-width:52ch}.hero h1{font-size:clamp(3rem,11vw,5.25rem)}figure{max-width:48rem}}@media(max-width:510px){.shell{width:calc(100% - 2rem)}header{gap:.5rem}nav{gap:.7rem}nav a{font-size:.85rem}.hero{padding-top:2.6rem}.head{display:block}.head a{display:inline-block;margin:.35rem 0}.os{width:31%}.rollback{width:22%}th,td{font-size:.88rem;padding:.65rem .5rem .65rem 0}.meta{font-size:.78rem}figure::before{inset:-1rem -.5rem}}
+
+section[id]{scroll-margin-top:1.75rem}.feature,.getting-started{border-top:1px solid var(--line);padding:clamp(2.5rem,5vw,4.7rem) 0}
+.feature-grid{display:grid;grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr);gap:clamp(1.4rem,4vw,4rem);align-items:center;margin-top:1.4rem}
+.feature dl{margin:0}.feature dt{font-weight:690;font-size:1.12rem}.feature dd{margin:.28rem 0 1.15rem;color:var(--sub);max-width:48ch}.feature dd:last-child{margin-bottom:0}
+.feature figure::before{display:none}.feature .glass{background:#1b2822a6;border-color:#536b5e}.feature-intro,.start-intro{color:var(--sub);margin:.55rem 0 0}
+.testmatrix .check{color:var(--green);font-weight:700;white-space:nowrap}.testmatrix .check span[aria-hidden]{margin-right:.26rem}.testmatrix .testname{width:53%}.testmatrix .testos{width:23.5%}.testmatrix thead span{display:block;color:var(--sub);font-size:.84em;font-weight:450}
+.steps{padding:0;margin:1.4rem 0 1.35rem;list-style:none;counter-reset:step;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.55rem}
+.steps li{border-top:1px solid var(--line);padding:1rem 0 0;counter-increment:step;min-width:0}.steps li::before{content:counter(step,decimal-leading-zero);display:block;color:var(--green);font-size:.9rem;font-variant-numeric:tabular-nums;margin-bottom:.3rem}.steps strong{display:block;font-size:1.1rem}.steps p{margin:.24rem 0 0;color:var(--sub)}
+.trust{border-left:2px solid #728b7d;padding:.23rem 1rem;margin:1.55rem 0;color:var(--sub)}.trust strong{color:var(--fg)}.getting-started .button{margin-top:.3rem}.footerlinks{display:flex;gap:1rem;flex-wrap:wrap}
+@media(max-width:850px){.feature-grid{grid-template-columns:1fr}.feature figure{max-width:48rem}}
+@media(max-width:550px){.steps{grid-template-columns:1fr;gap:.8rem;margin-top:1.1rem}.steps li{padding:.75rem 0 0}header{align-items:flex-start}nav{justify-content:flex-end;column-gap:.7rem;row-gap:.3rem}.testmatrix .testname{width:50%}.testmatrix .testos{width:25%}.testmatrix .check{white-space:normal}}
+</style><script src="download.js" defer></script><link rel="icon" type="image/png" sizes="96x96" href="favicon.png"><link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png"></head>
+<body><a class="skip" href="#main">К содержанию</a><div class="shell" id="top">
+<header><a class="brand" href="#top">TweakDock</a><nav aria-label="Разделы"><a href="#features">Возможности</a><a href="#testing">Тесты</a><a href="#start">Запуск</a><a href="https://github.com/timortamm54/TweakDock">GitHub</a></nav></header>
+<main id="main"><section class="hero" aria-labelledby="name">
+<div><h1 id="name">TweakDock</h1><p class="strap">Настройка и диагностика<br>Windows 10 и 11</p><p class="lede">Проверь состояние системы, найди большие файлы и дубликаты, настрой автозагрузку. Для части системных настроек доступен откат.</p><a class="button" id="download-zip" href="https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0.zip" referrerpolicy="no-referrer">Скачать ZIP</a><p class="version"><span id="download-version">v1.1.0</span> · <a href="https://github.com/timortamm54/TweakDock/releases/latest">Страница релиза</a></p></div>
+<figure><div class="glass"><img src="home.png" alt="Главный экран TweakDock: состояние памяти и диска, диагностика и быстрые действия" width="1737" height="975"><figcaption>TweakDock 1.1.0 на Windows 11 · скриншот тестовой ВМ</figcaption></div></figure>
+</section>
+<section class="feature" id="features" aria-labelledby="features-heading">
+<h2 id="features-heading">Что умеет TweakDock</h2>
+<p class="feature-intro">Диагностика, работа с файлами и настройки в одном окне.</p>
+<div class="feature-grid">
+<dl>
+<dt>Найти, что занимает место</dt>
+<dd>Посмотри крупные файлы и группы дубликатов. Перед удалением можно выбрать, что оставить, а что отправить в Корзину.</dd>
+<dt>Проверить систему и автозагрузку</dt>
+<dd>Посмотри загрузку памяти, свободное место и время работы Windows. Проверь приложения, запускающиеся вместе с системой.</dd>
+<dt>Применить настройки и при необходимости откатить их</dt>
+<dd>У настроек есть описание и уровень риска. Откат поддерживается не для всех операций и не возвращает удалённые файлы.</dd>
+</dl>
+<figure><div class="glass"><img src="duplicates.png" alt="Раздел «Дубликаты»: группы одинаковых файлов, размеры и отдельные кнопки перемещения в Корзину и удаления" loading="lazy"><figcaption>Поиск дубликатов на временных файлах · скриншот тестовой Windows 10</figcaption></div></figure>
+</div></section>
+<section class="tests" id="testing" aria-labelledby="test-heading"><div class="head"><h2 id="test-heading">Что проверено</h2><a href="https://github.com/timortamm54/TweakDock/blob/main/TESTING.md">Полный отчёт</a></div>
+<p>TweakDock 1.1.0 в VirtualBox. Файловые операции проверялись только на временных файлах.</p>
+<table class="table testmatrix" aria-label="Результаты тестов TweakDock 1.1.0">
+<thead><tr><th scope="col" class="testname">Сценарий</th><th scope="col" class="testos">Windows 10<span>LTSC · 19044</span></th><th scope="col" class="testos">Windows 11<span>Enterprise · 26300</span></th></tr></thead>
+<tbody><tr><th scope="row">Запуск EXE</th><td class="check"><span aria-hidden="true">✓</span> Да</td><td class="check"><span aria-hidden="true">✓</span> Да</td></tr>
+<tr><th scope="row">Русский и английский, масштаб 100% и 150%</th><td class="check"><span aria-hidden="true">✓</span> Да</td><td class="check"><span aria-hidden="true">✓</span> Да</td></tr>
+<tr><th scope="row">Поиск крупных файлов и дубликатов</th><td class="check"><span aria-hidden="true">✓</span> Да</td><td class="check"><span aria-hidden="true">✓</span> Да</td></tr>
+<tr><th scope="row">Откат после перезагрузки</th><td class="check"><span aria-hidden="true">✓</span> 5 параметров</td><td class="check"><span aria-hidden="true">✓</span> 9 параметров</td></tr></tbody></table>
+<details class="limits"><summary>Границы проверки</summary><p>Проверены указанные сборки Windows и отдельные группы настроек, а не все конфигурации. Корзина освобождает место после очистки. Установка обновлений выполняется вручную. Подробнее <a href="https://github.com/timortamm54/TweakDock/releases/tag/v1.1.0">в заметках к выпуску</a>.</p></details></section>
+<section class="getting-started" id="start" aria-labelledby="start-heading">
+<h2 id="start-heading">Как начать</h2><p class="start-intro">Установщик не нужен: программа распространяется в ZIP-архиве.</p>
+<ol class="steps"><li><strong>Скачай ZIP</strong><p>Открой официальный релиз GitHub и выбери архив программы без <code>-source</code> в имени.</p></li>
+<li><strong>Распакуй в отдельную папку</strong><p>Если старый WinOptimizer открыт, закрой его перед запуском.</p></li>
+<li><strong>Запусти TweakDock.exe</strong><p>Программа запросит права администратора. Для начала открой «Диагностику».</p></li></ol>
+<p class="trust"><strong>О цифровой подписи.</strong> EXE версии 1.1.0 не подписан, поэтому Windows может показать «Неизвестный издатель». Скачивай только с официальной страницы GitHub; контрольную сумму SHA-256 можно сверить <a href="https://github.com/timortamm54/TweakDock/releases/tag/v1.1.0">в описании релиза</a>.</p>
+<a class="button" href="https://github.com/timortamm54/TweakDock/releases/latest">Открыть релиз на GitHub</a>
+</section></main>
+<footer><span>TweakDock · ранее WinOptimizer</span><div class="footerlinks"><a href="https://github.com/timortamm54/TweakDock/blob/main/LICENSE">Лицензия MIT</a><a href="https://github.com/timortamm54/TweakDock/issues">Сообщить об ошибке</a></div></footer>
+</div></body></html>
