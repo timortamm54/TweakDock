@@ -47,7 +47,7 @@ function Restore-ValueSnapshot($entry) {
 }
 
 function Invoke-PowerCfg([string[]]$arguments) {
-    $output = & powercfg.exe @arguments
+    $output = & (Join-Path ([Environment]::SystemDirectory) 'powercfg.exe') @arguments
     if ($LASTEXITCODE -ne 0) { throw "powercfg $arguments ($LASTEXITCODE)" }
     return ($output -join ' ')
 }
@@ -61,6 +61,7 @@ function Get-TweakSnapshot($t) {
         if ($service.Status -notin 'Stopped','Running') { throw "⟦VolatileState⟧$($t.Svc)" }
         $path = 'HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc
         $state.Start = (Get-ValueSnapshot $path 'Start').Value
+        if ($state.Start -notin 2,3,4) { throw ('⟦UnsupportedSetting⟧' + $t.Svc) }
         $state.Delay = Get-ValueSnapshot $path 'DelayedAutoStart'
         $state.Running = $service.Status -eq 'Running'
     } elseif ($t.Tasks) {
@@ -108,10 +109,33 @@ function Get-TweakSnapshot($t) {
     return $state
 }
 
+function Assert-SnapshotBinding($saved, [string]$path, [string]$name) {
+    if ($saved -isnot [Collections.IDictionary] -or $saved.Exists -isnot [bool] -or
+        $saved.Path -isnot [string] -or $saved.Path -ne $path -or
+        $saved.Name -isnot [string] -or $saved.Name -ne $name -or
+        ($saved.Exists -and (!$saved.Kind -or $null -eq $saved.Value -or $saved.Missing.Count))) {
+        throw '⟦JournalMismatch⟧'
+    }
+    $ancestor=$saved.Path
+    foreach ($missing in $saved.Missing) {
+        if ($missing -isnot [string] -or $missing -ne $ancestor -or $ancestor -notmatch '\\[^\\]+$') {
+            throw '⟦JournalMismatch⟧'
+        }
+        $ancestor=Split-Path -Parent $ancestor
+    }
+}
+
 function Restore-TweakSnapshot($t, $state) {
     $ErrorActionPreference = 'Stop'
     if ($state.Id -ne $t.Id) { throw '⟦JournalMismatch⟧' }
     if ($t.Items) {
+        # Reject incomplete or stale snapshots before the first registry change.
+        if ($state.Values.Count -ne $t.Items.Count) { throw '⟦JournalMismatch⟧' }
+        for ($i=0; $i -lt $t.Items.Count; $i++) {
+            $saved = $state.Values[$i]
+            $item = $t.Items[$i]
+            Assert-SnapshotBinding $saved $item[0] $item[1]
+        }
         $failures = @()
         for ($i = $state.Values.Count - 1; $i -ge 0; $i--) {
             try { Restore-ValueSnapshot $state.Values[$i] }
@@ -119,6 +143,8 @@ function Restore-TweakSnapshot($t, $state) {
         }
         if ($failures.Count) { throw ($failures -join [Environment]::NewLine) }
     } elseif ($t.Svc) {
+        if ($state.Start -notin 2,3,4 -or $state.Running -isnot [bool]) { throw '⟦JournalMismatch⟧' }
+        Assert-SnapshotBinding $state.Delay ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $t.Svc) 'DelayedAutoStart'
         $types = @{ 2 = 'Automatic'; 3 = 'Manual'; 4 = 'Disabled' }
         Set-Service $t.Svc -StartupType $types[[int]$state.Start]
         Restore-ValueSnapshot $state.Delay
@@ -126,6 +152,15 @@ function Restore-TweakSnapshot($t, $state) {
         $actual = Get-TweakSnapshot $t
         if ($actual.Start -ne $state.Start -or $actual.Running -ne $state.Running) { throw "⟦VerifyFailed⟧$($t.Svc)" }
     } elseif ($t.Tasks) {
+        if (!$state.Tasks.Count) { throw '⟦JournalMismatch⟧' }
+        $seen=@{}
+        foreach ($task in $state.Tasks) {
+            $full=$task.Path + $task.Name
+            if ($task.Enabled -isnot [bool] -or $task.Path -isnot [string] -or !$task.Path.EndsWith('\') -or
+                $task.Name -isnot [string] -or !$task.Name -or $task.Name.Contains('\') -or
+                $full -notin $t.Tasks -or $seen.ContainsKey($full)) { throw '⟦JournalMismatch⟧' }
+            $seen[$full]=$true
+        }
         $failures = @()
         foreach ($task in $state.Tasks) {
             try {
@@ -152,6 +187,8 @@ function Restore-TweakSnapshot($t, $state) {
             'defcpu' { Set-MpPreference -ScanAvgCPULoadFactor $state.Load -EnableLowCpuPriority $state.Low }
             'memcomp' { if ($state.Memory) { Enable-MMAgent -MemoryCompression } else { Disable-MMAgent -MemoryCompression } }
             'hiber' {
+                Assert-SnapshotBinding $state.SizeSetting 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' 'HiberFileSizePercent'
+                Assert-SnapshotBinding $state.FastStart 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power' 'HiberbootEnabled'
                 if ($state.Hibernate) {
                     [void](Invoke-PowerCfg @('/h','on'))
                     if ($state.FileType -in 1,2) {
@@ -166,7 +203,7 @@ function Restore-TweakSnapshot($t, $state) {
             }
             { $_ -in 'lastaccess','ntfs8dot3' } {
                 $field = if ($_ -eq 'lastaccess') { 'disablelastaccess' } else { 'disable8dot3' }
-                & fsutil.exe behavior set $field $state.Mode | Out-Null
+                & (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe') behavior set $field $state.Mode | Out-Null
                 if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" }
             }
         }
@@ -179,12 +216,24 @@ function Read-TweakJournal {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $path = "HKLM:\SOFTWARE\WinOptimizer\Transactions\$sid"
     $value = Get-ValueSnapshot $path 'Journal'
-    if ($value.Exists) { return [Management.Automation.PSSerializer]::Deserialize($value.Value) }
+    if ($value.Exists) {
+        if ($value.Kind -ne 'String') { throw '⟦JournalMismatch⟧' }
+        $journal=[Management.Automation.PSSerializer]::Deserialize($value.Value)
+        if ($journal -isnot [Collections.IDictionary] -or $journal.Baseline -isnot [Collections.IDictionary] -or
+            $journal.Last -isnot [Collections.IList] -or $journal.Pending -isnot [bool]) { throw '⟦JournalMismatch⟧' }
+        # PSSerializer may restore a list as ArrayList. Keep append and slice semantics consistent.
+        $journal.Last=@($journal.Last)
+        return $journal
+    }
     return @{ Baseline = @{}; Last = @(); Pending = $false }
 }
 function Save-TweakJournal($journal) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    Set-Reg "HKLM:\SOFTWARE\WinOptimizer\Transactions\$sid" 'Journal' ([Management.Automation.PSSerializer]::Serialize($journal,16)) String
+    $path="HKLM:\SOFTWARE\WinOptimizer\Transactions\$sid"
+    $xml=[Management.Automation.PSSerializer]::Serialize($journal,16)
+    Set-Reg $path 'Journal' $xml String
+    $saved=Get-ValueSnapshot $path 'Journal'
+    if (!$saved.Exists -or $saved.Kind -ne 'String' -or $saved.Value -cne $xml) { throw '⟦JournalMismatch⟧' }
 }
 function Assert-TweakCompatible($change) {
     $t = $change.T
@@ -225,9 +274,12 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
     $journal = Read-TweakJournal
     if ($undo) {
         if (-not $journal.Last.Count) { throw '⟦NoBatch⟧' }
+        if ($Sync.Cancel) { return }
         $journal.Pending = $true
         Save-TweakJournal $journal
         for ($i = $journal.Last.Count - 1; $i -ge 0; $i--) {
+            # Stop only between fully restored and persisted entries.
+            if ($Sync.Cancel) { return }
             $entry = $journal.Last[$i]
             $t = $catalog | Where-Object Id -eq $entry.Before.Id | Select-Object -First 1
             if (-not $t) { throw "⟦UnsupportedSetting⟧$($entry.Before.Id)" }
@@ -242,6 +294,7 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
     }
     if ($journal.Pending) { throw '⟦UndoPending⟧' }
     foreach ($change in $changes) {
+        if ($Sync.Cancel) { return }
         Assert-TweakCompatible $change
         if ($change.T.Svc -and -not $change.Enable -and -not $journal.Baseline[$change.T.Id] -and
             (Get-SvcBackup $change.T.Svc) -notmatch '^[234]\|[01]$') {
@@ -259,6 +312,7 @@ function Invoke-TweakBatch($changes, $catalog, [bool]$undo) {
         $Sync.Progress = '⟦Applying⟧' + $t.Name
         $before = Get-TweakSnapshot $t
         if ($t.Svc -and $c.Enable -and @( (Get-Service $t.Svc).DependentServices | Where-Object Status -ne Stopped ).Count) { throw "⟦Dependency⟧$($t.Svc)" }
+        if ($Sync.Cancel) { return }
         $priorBatch = $null
         if ($first) { $priorBatch = $journal.Last; $journal.Last = @(); $first = $false }
         $old = $journal.Baseline[$t.Id]

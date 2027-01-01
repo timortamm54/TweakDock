@@ -24,7 +24,13 @@ function Select-OptimizerRelease($releases,[string]$current) {
         elseif ($r.html_url -and $r.html_url -cne "$repo/tag/$tag") { continue }
         $asset = $null
         foreach ($a in $r.assets) {
-            if ($a.name -cnotmatch '\A(?:TweakDock|WinOptimizer)(?:-v?[0-9][0-9.]*(-[rR][cC][.0-9]*)?)?(?:-x64)?\.zip\z') { continue }
+            if ($a.name -isnot [string] -or $a.name -cnotmatch '\A(?:TweakDock|WinOptimizer)-v?([0-9.]+(?:-[rR][cC][.0-9]*)?)(?:-x64)?\.zip\z') { continue }
+            $label=$Matches[1]
+            # The first published RC used a short name without the patch or RC number.
+            $legacyRC=$a.name -ceq 'WinOptimizer-1.1-RC.zip' -and $tag -ceq 'v1.1.0-rc.1'
+            if (!$legacyRC -and (Convert-ReleaseVersion $label) -ne $candidate) { continue }
+            if ($a.browser_download_url -isnot [string] -or $a.digest -isnot [string] -or
+                ($a.size -isnot [int] -and $a.size -isnot [long])) { continue }
             if ($a.browser_download_url -cne "$repo/download/$tag/$($a.name)" -or $a.state -ne 'uploaded') { continue }
             if ($a.size -lt 4096 -or $a.size -gt 64MB -or $a.digest -cnotmatch '\Asha256:[a-f0-9]{64}\z') { continue }
             $asset=$a
@@ -64,7 +70,7 @@ function Read-ReleaseBytes([uri]$uri,[int]$limit) {
     } finally { $client.Dispose(); $timeout.Dispose() }
 }
 function Save-OptimizerArchive($asset,[byte[]]$bytes) {
-    if ($bytes.Length -ne $asset.size -or $bytes.Length -gt 64MB) { throw 'Invalid size' }
+    if ($bytes.Length -lt 4096 -or $bytes.Length -ne $asset.size -or $bytes.Length -gt 64MB) { throw 'Invalid size' }
     $sha=[Security.Cryptography.SHA256]::Create()
     try { $digest=[BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','') } finally { $sha.Dispose() }
     if ($asset.digest -ne "sha256:$digest") { throw 'Invalid digest' }
@@ -76,19 +82,39 @@ function Save-OptimizerArchive($asset,[byte[]]$bytes) {
             $count=0
             $total=0L
             $seen=@{}
+            if ($zip.Entries.Count -gt 128) { throw 'Unexpected content' }
             foreach ($entry in $zip.Entries) {
                 $name=$entry.FullName
                 if ($name -cnotmatch '\A(?:(?:TweakDock|WinOptimizer)\.exe|(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.(?:md|txt)|LICENSE)\z' -or $seen[$name]) { throw 'Unexpected content' }
                 $seen[$name]=$true
+                if ($entry.Length -gt 128MB) { throw 'Archive too large' }
                 $total+=$entry.Length
                 if ($total -gt 128MB) { throw 'Archive too large' }
-                if ($name -cin 'WinOptimizer.exe','TweakDock.exe') {
-                    $count++
-                    $stream=$entry.Open()
+                # Read every entry to its declared length, including any documentation.
+                $stream=$entry.Open()
+                try {
+                    $buffer=New-Object byte[] 65536
+                    $length=0L
+                    $isExe=$name -cin 'WinOptimizer.exe','TweakDock.exe'
+                    if ($isExe) { $count++; $header=[IO.MemoryStream]::new() }
                     try {
-                        if ($entry.Length -lt 4096 -or $stream.ReadByte() -ne 77 -or $stream.ReadByte() -ne 90) { throw 'Invalid executable' }
-                    } finally { $stream.Dispose() }
-                }
+                        while (($n=$stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                            $length+=$n
+                            if ($length -gt $entry.Length) { throw 'Invalid size' }
+                            if ($isExe -and $header.Length -lt 65536) {
+                                $header.Write($buffer,0,[Math]::Min($n,65536-[int]$header.Length))
+                            }
+                        }
+                        if ($length -ne $entry.Length) { throw 'Invalid size' }
+                        if ($isExe) {
+                            $data=$header.ToArray()
+                            if ($length -lt 4096 -or [BitConverter]::ToUInt16($data,0) -ne 0x5a4d) { throw 'Invalid executable' }
+                            $pe=[BitConverter]::ToInt32($data,60)
+                            if ($pe -lt 64 -or $pe -gt $data.Length-26 -or [BitConverter]::ToUInt32($data,$pe) -ne 0x4550 -or
+                                [BitConverter]::ToUInt16($data,$pe+24) -notin 0x10b,0x20b) { throw 'Invalid executable' }
+                        }
+                    } finally { if ($isExe) { $header.Dispose() } }
+                } finally { $stream.Dispose() }
             }
             if ($count -ne 1) { throw 'Missing executable' }
         } finally { $zip.Dispose() }

@@ -58,7 +58,9 @@ namespace WinOptimizer {
             "Windows", "Program Files", "Program Files (x86)", "ProgramData", "Recovery", "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "Boot", "EFI"
         };
         static bool LocalPath(string p) {
-            if (String.IsNullOrEmpty(p) || p.Length < 3 || !Char.IsLetter(p[0]) || p[1] != ':' || p[2] != '\\') return false;
+            if (String.IsNullOrEmpty(p) || p.Length < 3 || !((p[0]>='A' && p[0]<='Z') || (p[0]>='a' && p[0]<='z')) || p[1] != ':' || p[2] != '\\') return false;
+            if (p.IndexOf(@"\\",StringComparison.Ordinal) >= 0) return false;
+            foreach (char ch in p) if (Char.IsControl(ch)) return false;
             foreach (string part in p.Substring(3).Split('\\')) {
                 if (part == "." || part == ".." || part.EndsWith(".") || part.EndsWith(" ") ||
                     part.IndexOfAny(new char[]{':','/','*','?','"','<','>','|'}) >= 0 || Excluded.Contains(part)) return false;
@@ -83,8 +85,16 @@ namespace WinOptimizer {
             }
             return false;
         }
+        public static bool CanScan(string root,string[] roots) {
+            if (!LocalPath(root)) return false;
+            DriveType drive = new DriveInfo(root.Substring(0,3)).DriveType;
+            if (drive != DriveType.Fixed && drive != DriveType.Removable && drive != DriveType.Ram) return false;
+            if (IsProtected(root,roots)) return false;
+            uint attr=GetFileAttributesW(@"\\?\" + root);
+            return attr != UInt32.MaxValue && (attr & (Directory|Reparse|SystemFile)) == Directory;
+        }
         public static List<FileEntry> Scan(string root,long minimum,int maximum,string[] roots,IDictionary state) {
-            if (IsProtected(root,roots)) throw new IOException("⟦ProtectedFoldersCannotBeScanned⟧");
+            if (!CanScan(root,roots)) throw new IOException("⟦ProtectedFoldersCannotBeScanned⟧");
             var result = new List<FileEntry>();
             var directories = new Stack<string>();
             directories.Push(root.TrimEnd('\\'));
@@ -121,7 +131,8 @@ namespace WinOptimizer {
                     if (!(bool)state["Cancel"] && Marshal.GetLastWin32Error() != 18) skipped++;
                 } finally { FindClose(handle); }
             }
-            if (maximum > 0) {
+            if ((bool)state["Cancel"]) { result.Clear(); matched=0; }
+            else if (maximum > 0) {
                 result.Sort(order);
                 if (result.Count > maximum) result.RemoveRange(maximum,result.Count-maximum);
             }
@@ -146,6 +157,7 @@ namespace WinOptimizer {
             } catch { handle.Dispose(); throw; }
         }
         static string HashStream(Stream stream,long limit,IDictionary state) {
+            if ((bool)state["Cancel"]) throw new OperationCanceledException();
             stream.Position=0;
             using (var sha=SHA256.Create()) {
                 long remaining=limit>0 ? Math.Min(limit,stream.Length) : stream.Length;
@@ -192,6 +204,7 @@ namespace WinOptimizer {
         }
 
         public static void Remove(FileEntry entry,FileEntry keeper,string expectedHash,string[] roots,IDictionary state,bool permanent) {
+            if ((bool)state["Cancel"]) throw new OperationCanceledException();
             if (!permanent && new DriveInfo(entry.FullName.Substring(0,3)).DriveType != DriveType.Fixed)
                 throw new IOException("⟦RecycleUnavailable⟧");
             if ((keeper==null) != String.IsNullOrEmpty(expectedHash)) throw new IOException("⟦CopiesChanged⟧");

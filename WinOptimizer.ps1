@@ -101,7 +101,7 @@ try { $g0 = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:Scale =
 $script:DisplayScale = $script:Scale
 
 # ---------- 0. Права администратора ----------
-$script:LogDir  = Join-Path $env:ProgramData 'WinOptimizer'
+$script:LogDir  = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'WinOptimizer'
 if ($SmokeTest) { $script:LogDir = Join-Path ([IO.Path]::GetTempPath()) ('WinOptimizer-test-' + [guid]::NewGuid().ToString('N')) }
 $script:LogFile = Join-Path $script:LogDir 'log.txt'
 $script:SettingsFile = Join-Path $script:LogDir 'settings.txt'
@@ -121,7 +121,7 @@ if ($savedLanguage -in 'ru','en') { $script:UiOptions.Language = $savedLanguage 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $SmokeTest -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     try {
-        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
+        Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Verb RunAs -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath)
     } catch {
         [System.Windows.Forms.MessageBox]::Show((Get-UiText '⟦AdministratorPrivilegesAreRequired⟧'), 'TweakDock') | Out-Null
     }
@@ -364,7 +364,7 @@ function Get-ExistingTasks($list) {
 
 # ---- параметры электропитания (только «от сети», текущая схема) ----
 function Get-PowerAC([string]$sub, [string]$set) {
-    $o = (powercfg /query SCHEME_CURRENT $sub $set) -join "`n"
+    $o = (Invoke-PowerCfg @('/query','SCHEME_CURRENT',$sub,$set)) -join "`n"
     $m = [regex]::Matches($o, '0x[0-9a-fA-F]{8}')
     if ($m.Count -ge 2) { return [Convert]::ToInt32($m[$m.Count - 2].Value, 16) }
     return $null
@@ -443,7 +443,7 @@ $guidRx = '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA
 $C = '⟦Performance⟧'
 Add-Tweak -Id 'power' -Cat $C -Name '⟦HighPerformancePowerPlan⟧' -Risk '⟦DesktopOnly⟧' `
     -Desc '⟦ReducesPowerSavingDelaysOnDesktops⟧' `
-    -Check { ((powercfg /getactivescheme) -join ' ') -match 'e9a42b02-d5df-448d-aa00-03f14749eb61|8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|Ultimate|High performance|Максимальная|Высокая' } `
+    -Check { ((Invoke-PowerCfg @('/getactivescheme')) -join ' ') -match 'e9a42b02-d5df-448d-aa00-03f14749eb61|8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c|Ultimate|High performance|Максимальная|Высокая' } `
     -On { [void](Invoke-PowerCfg @('/setactive','8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c')) } `
     -Off { [void](Invoke-PowerCfg @('/setactive','381b4222-f694-41f0-9685-ff5bb260df2e')) }
 
@@ -671,14 +671,14 @@ Add-Tweak -Id 'transparency' -Cat $C -Name '⟦TurnOffTransparencyEffects⟧' -E
 Add-Tweak -Id 'lastaccess' -Cat $C -Name '⟦NtfsDisableLastAccessTimestampUpdates⟧' -Level 2 `
     -Desc '⟦ReducesTimestampWritesWhenReadingFiles⟧' `
     -Check { ((Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'NtfsDisableLastAccessUpdate') -band 1) -eq 1 } `
-    -On { fsutil behavior set disablelastaccess 1 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } } `
-    -Off { fsutil behavior set disablelastaccess 2 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } }
+    -On { & (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe') behavior set disablelastaccess 1 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } } `
+    -Off { & (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe') behavior set disablelastaccess 2 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } }
 
 Add-Tweak -Id 'ntfs8dot3' -Cat $C -Name '⟦NtfsDisableCreationOfShort8⟧' -Risk '⟦Moderate⟧' -Level 3 -Reboot `
     -Desc '⟦AffectsNewFilesLegacyInstallersMay⟧' `
     -Check { (Get-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' 'NtfsDisable8dot3NameCreation') -eq 1 } `
-    -On { fsutil behavior set disable8dot3 1 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } } `
-    -Off { fsutil behavior set disable8dot3 2 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } }
+    -On { & (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe') behavior set disable8dot3 1 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } } `
+    -Off { & (Join-Path ([Environment]::SystemDirectory) 'fsutil.exe') behavior set disable8dot3 2 | Out-Null; if ($LASTEXITCODE) { throw "fsutil ($LASTEXITCODE)" } }
 
 Add-Tweak -Id 'memcomp' -Cat $C -Name '⟦TurnOffMemoryCompression⟧' -Risk '⟦Moderate⟧' -Reboot `
     -Desc '⟦MayIncreasePagingUnderMemoryPressure⟧' `
@@ -873,21 +873,22 @@ foreach ($t in $script:Tweaks) {
 #  ОЧИСТКА
 # ==========================================================================
 $L = [Environment]::GetFolderPath('LocalApplicationData')
+$roaming = [Environment]::GetFolderPath('ApplicationData')
 $userTemp = Join-Path $L 'Temp'
 $CleanTargets = @(
     @{ Id = 'tmpuser'; Name = '⟦UserTemporaryFiles⟧'; Desc = '⟦TempFolder⟧'; Checked = $true; Paths = @($userTemp) },
-    @{ Id = 'tmpwin'; Name = '⟦WindowsTemporaryFiles⟧'; Desc = 'C:\Windows\Temp'; Checked = $false; Paths = @((Join-Path $env:windir 'Temp')) },
-    @{ Id = 'wu'; Type = 'WU'; Name = '⟦WindowsUpdateDownloadCache⟧'; Desc = '⟦DownloadedUpdatesInSoftwaredistributionDownload⟧'; Checked = $false; Paths = @((Join-Path $env:windir 'SoftwareDistribution\Download')) },
-    @{ Id = 'do'; Name = '⟦DeliveryOptimizationCache⟧'; Desc = '⟦DownloadedDeliveryData⟧'; Checked = $false; Paths = @((Join-Path $env:windir 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache')) },
+    @{ Id = 'tmpwin'; Name = '⟦WindowsTemporaryFiles⟧'; Desc = 'C:\Windows\Temp'; Checked = $false; Paths = @((Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp')) },
+    @{ Id = 'wu'; Type = 'WU'; Name = '⟦WindowsUpdateDownloadCache⟧'; Desc = '⟦DownloadedUpdatesInSoftwaredistributionDownload⟧'; Checked = $false; Paths = @((Join-Path ([Environment]::GetFolderPath('Windows')) 'SoftwareDistribution\Download')) },
+    @{ Id = 'do'; Name = '⟦DeliveryOptimizationCache⟧'; Desc = '⟦DownloadedDeliveryData⟧'; Checked = $false; Paths = @((Join-Path ([Environment]::GetFolderPath('Windows')) 'ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache')) },
     @{ Id = 'shader'; Name = '⟦ShaderCachesDirectxNvidiaAmd⟧'; Desc = '⟦GamesRebuildTheseCachesAndMay⟧'; Checked = $true; Paths = @("$L\D3DSCache", "$L\NVIDIA\DXCache", "$L\NVIDIA\GLCache", "$L\AMD\DxCache", "$L\AMD\GLCache") },
     @{ Id = 'thumb'; Name = '⟦ThumbnailCache⟧'; Desc = '⟦ThumbnailAndIconDatabasesFilesIn⟧'; Checked = $true; Paths = @("$L\Microsoft\Windows\Explorer\thumbcache_*.db", "$L\Microsoft\Windows\Explorer\iconcache_*.db") },
     @{ Id = 'inet'; Name = '⟦InternetCacheInetcache⟧'; Desc = '⟦CachedContentFromWindowsWebComponents⟧'; Checked = $true; Paths = @("$L\Microsoft\Windows\INetCache") },
     @{ Id = 'store'; Name = '⟦MicrosoftStoreCache⟧'; Desc = '⟦LocalStoreCacheFiles⟧'; Checked = $true; Paths = @("$L\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalCache") },
-    @{ Id = 'winlogs'; Name = '⟦WindowsServicingLogs⟧'; Desc = '⟦CbsDismAndWindowsUpdateLogs⟧'; Checked = $false; Paths = @((Join-Path $env:windir 'Logs\CBS'), (Join-Path $env:windir 'Logs\DISM'), (Join-Path $env:windir 'Logs\WindowsUpdate'), (Join-Path $env:ProgramData 'USOShared\Logs')) },
-    @{ Id = 'appcache'; Name = '⟦ApplicationCaches⟧'; Desc = '⟦CloseDiscordSlackVsCodeSpotify⟧'; Checked = $true; Paths = @("$env:APPDATA\discord\Cache", "$env:APPDATA\discord\Code Cache", "$env:APPDATA\discord\GPUCache", "$env:APPDATA\Slack\Cache", "$env:APPDATA\Slack\Code Cache", "$env:APPDATA\Slack\GPUCache", "$env:APPDATA\Code\Cache", "$env:APPDATA\Code\CachedData", "$env:APPDATA\Code\Code Cache", "$env:APPDATA\Code\GPUCache", "$L\Spotify\Storage", "$L\Steam\htmlcache", "$L\EpicGamesLauncher\Saved\webcache*") },
+    @{ Id = 'winlogs'; Name = '⟦WindowsServicingLogs⟧'; Desc = '⟦CbsDismAndWindowsUpdateLogs⟧'; Checked = $false; Paths = @((Join-Path ([Environment]::GetFolderPath('Windows')) 'Logs\CBS'), (Join-Path ([Environment]::GetFolderPath('Windows')) 'Logs\DISM'), (Join-Path ([Environment]::GetFolderPath('Windows')) 'Logs\WindowsUpdate'), (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'USOShared\Logs')) },
+    @{ Id = 'appcache'; Name = '⟦ApplicationCaches⟧'; Desc = '⟦CloseDiscordSlackVsCodeSpotify⟧'; Checked = $true; Paths = @("$roaming\discord\Cache", "$roaming\discord\Code Cache", "$roaming\discord\GPUCache", "$roaming\Slack\Cache", "$roaming\Slack\Code Cache", "$roaming\Slack\GPUCache", "$roaming\Code\Cache", "$roaming\Code\CachedData", "$roaming\Code\Code Cache", "$roaming\Code\GPUCache", "$L\Spotify\Storage", "$L\Steam\htmlcache", "$L\EpicGamesLauncher\Saved\webcache*") },
     @{ Id = 'devcache'; Name = '⟦DeveloperCaches⟧'; Desc = '⟦NpmPipAndNugetMayDownload⟧'; Checked = $false; Paths = @("$L\npm-cache", "$L\pip\Cache", "$L\NuGet\v3-cache") },
-    @{ Id = 'wer'; Name = '⟦WindowsErrorReportingFiles⟧'; Desc = 'ProgramData\Microsoft\Windows\WER'; Checked = $false; Paths = @((Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportArchive'), (Join-Path $env:ProgramData 'Microsoft\Windows\WER\ReportQueue'), (Join-Path $env:ProgramData 'Microsoft\Windows\WER\Temp')) },
-    @{ Id = 'dumps'; Name = '⟦MemoryAndCrashDumps⟧'; Desc = 'CrashDumps, Minidump, MEMORY.DMP'; Checked = $false; Paths = @("$L\CrashDumps", (Join-Path $env:windir 'Minidump'), (Join-Path $env:windir 'MEMORY.DMP'), (Join-Path $env:windir 'LiveKernelReports')) },
+    @{ Id = 'wer'; Name = '⟦WindowsErrorReportingFiles⟧'; Desc = 'ProgramData\Microsoft\Windows\WER'; Checked = $false; Paths = @((Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows\WER\ReportArchive'), (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows\WER\ReportQueue'), (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows\WER\Temp')) },
+    @{ Id = 'dumps'; Name = '⟦MemoryAndCrashDumps⟧'; Desc = 'CrashDumps, Minidump, MEMORY.DMP'; Checked = $false; Paths = @("$L\CrashDumps", (Join-Path ([Environment]::GetFolderPath('Windows')) 'Minidump'), (Join-Path ([Environment]::GetFolderPath('Windows')) 'MEMORY.DMP'), (Join-Path ([Environment]::GetFolderPath('Windows')) 'LiveKernelReports')) },
     @{ Id = 'chrome'; Name = '⟦GoogleChromeCache⟧'; Desc = '⟦CloseChromeFirstPasswordsAndBookmarks⟧'; Checked = $true; Paths = @("$L\Google\Chrome\User Data\*\Cache", "$L\Google\Chrome\User Data\*\Code Cache", "$L\Google\Chrome\User Data\*\GPUCache") },
     @{ Id = 'edge'; Name = '⟦MicrosoftEdgeCache⟧'; Desc = '⟦CloseTheBrowserBeforeCleaning⟧'; Checked = $true; Paths = @("$L\Microsoft\Edge\User Data\*\Cache", "$L\Microsoft\Edge\User Data\*\Code Cache", "$L\Microsoft\Edge\User Data\*\GPUCache") },
     @{ Id = 'brave'; Name = '⟦BraveCache⟧'; Desc = '⟦CloseTheBrowserBeforeCleaning⟧'; Checked = $true; Paths = @("$L\BraveSoftware\Brave-Browser\User Data\*\Cache", "$L\BraveSoftware\Brave-Browser\User Data\*\Code Cache", "$L\BraveSoftware\Brave-Browser\User Data\*\GPUCache") },
@@ -915,6 +916,8 @@ function Get-Targets($paths) {
         $escaped = [Management.Automation.WildcardPattern]::Escape($p).Replace(([char]96 + '*'), '*')
         foreach ($item in (Get-Item -Path $escaped -Force -ErrorAction SilentlyContinue)) {
             if ($item.FullName.TrimEnd('\') -eq [IO.Path]::GetPathRoot($item.FullName).TrimEnd('\')) { continue }
+            if ($script:Sync.Cancel) { return }
+            if ($item.Attributes -band [IO.FileAttributes]::System) { continue }
             if (-not (Test-LinkPath $item.FullName)) { $item }
         }
     }
@@ -942,6 +945,7 @@ function Get-DirSize([string]$root) {
         if ($script:Sync.Cancel) { break }
         $dir = $stack.Pop()
         try {
+            if (Test-LinkPath $dir) { continue }
             $di = New-Object System.IO.DirectoryInfo($dir)
             foreach ($f in $di.EnumerateFiles()) {
                 if ($script:Sync.Cancel) { break }
@@ -949,7 +953,7 @@ function Get-DirSize([string]$root) {
             }
             foreach ($d in $di.EnumerateDirectories()) {
                 if ($script:Sync.Cancel) { break }
-                if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if ($d.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::System)) { continue }
                 $stack.Push($d.FullName)
             }
         } catch { Write-Log ($dir + ': ' + $_.Exception.Message) }
@@ -969,7 +973,7 @@ function Remove-TreeSafe([string]$path, [bool]$removeSelf) {
         }
         foreach ($d in $di.EnumerateDirectories()) {
             if ($script:Sync.Cancel) { break }
-            if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if ($d.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::System)) {
                 continue
             } else {
                 Remove-TreeSafe $d.FullName $true
@@ -980,6 +984,7 @@ function Remove-TreeSafe([string]$path, [bool]$removeSelf) {
 }
 
 function Get-ItemSize($item) {
+    if ($item.Attributes -band ([IO.FileAttributes]::System -bor [IO.FileAttributes]::ReparsePoint)) { return 0L }
     if ($item.PSIsContainer) { return (Get-DirSize $item.FullName) }
     return [long]$item.Length
 }
@@ -990,7 +995,7 @@ function Get-CleanSize($t) {
             $sum = Get-RecycleBytes
         }
         'Events' {
-            $d = Join-Path $env:windir 'System32\winevt\Logs'
+            $d = Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\winevt\Logs'
             $m = Get-ChildItem -LiteralPath $d -Force -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
             $sum = [long]$m.Sum
         }
@@ -1010,29 +1015,37 @@ function Clear-Target($t) {
             }
         }
         'Events' {
-            foreach ($log in (wevtutil el)) {
+            $wevtutil=Join-Path ([Environment]::SystemDirectory) 'wevtutil.exe'
+            $logs=& $wevtutil el
+            if ($LASTEXITCODE) { throw "wevtutil ($LASTEXITCODE)" }
+            foreach ($log in $logs) {
                 if ($script:Sync.Cancel) { break }
-                $output = wevtutil cl "$log" 2>&1
+                $output = & $wevtutil cl "$log" 2>&1
                 if ($LASTEXITCODE) { throw ("wevtutil [$log] $output") }
             }
         }
         'WinOld' {
-            Start-Process -FilePath 'cleanmgr.exe' -Wait -ErrorAction Stop
+            Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'cleanmgr.exe') -Wait -ErrorAction Stop
         }
         'WU' {
             # Skip locked downloads. Windows Update and BITS keep their service state.
             foreach ($i in (Get-Targets $t.Paths)) {
+                if ($script:Sync.Cancel) { break }
                 if ($i.PSIsContainer) { Remove-TreeSafe $i.FullName $false }
             }
         }
         default {
             foreach ($i in (Get-Targets $t.Paths)) {
+                if ($script:Sync.Cancel) { break }
                 if ($i.PSIsContainer) {
                     Remove-TreeSafe $i.FullName $false
                 } else {
-                    if (-not ($i.Attributes -band [IO.FileAttributes]::System)) {
-                        try { $i.Delete() } catch { Write-Log ($i.FullName + ': ' + $_.Exception.Message) }
-                    }
+                    try {
+                        if (Test-LinkPath $i.FullName) { continue }
+                        if ([IO.File]::GetAttributes($i.FullName) -band [IO.FileAttributes]::System) { continue }
+                        if ($script:Sync.Cancel) { break }
+                        $i.Delete()
+                    } catch { Write-Log ($i.FullName + ': ' + $_.Exception.Message) }
                 }
             }
         }
@@ -1110,7 +1123,7 @@ function Get-StartupEntries {
     }
     $folders = @(
         @{ Path = (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'); Appr = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; Src = '⟦StartupFolderCurrentUser⟧' },
-        @{ Path = (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp'); Appr = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; Src = '⟦StartupFolderAllUsers⟧' }
+        @{ Path = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows\Start Menu\Programs\StartUp'); Appr = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder'; Src = '⟦StartupFolderAllUsers⟧' }
     )
     foreach ($f in $folders) {
         if (-not (Test-Path -LiteralPath $f.Path)) { continue }
@@ -2038,7 +2051,7 @@ $script:Bg = $null
 $script:BgQueue = New-Object System.Collections.Queue
 $script:BgPrelude = $null
 $script:BgFuncNames = @(
-    'Get-UiText','Get-ValueSnapshot','Test-RegistrySnapshot','Restore-ValueSnapshot','Invoke-PowerCfg','Get-TweakSnapshot','Restore-TweakSnapshot',
+    'Get-UiText','Get-ValueSnapshot','Test-RegistrySnapshot','Assert-SnapshotBinding','Restore-ValueSnapshot','Invoke-PowerCfg','Get-TweakSnapshot','Restore-TweakSnapshot',
     'Assert-TweakTarget','Assert-TweakCompatible','Read-TweakJournal','Save-TweakJournal','Invoke-TweakBatch',
     'Write-Log', 'Open-TweakRegistryKey', 'Set-Reg', 'Get-Reg', 'Remove-Reg', 'Format-Size', 'Get-TweakBlock',
     'Get-SvcBackup', 'Restore-SvcStart', 'Get-ExistingTasks',
@@ -2294,7 +2307,7 @@ function Select-Profile([int]$level) {
 
 function Restart-Explorer([switch]$ClearIconCache) {
     $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
-    $explorerPath = Join-Path $env:windir 'explorer.exe'
+    $explorerPath = Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe'
     function Get-SessionExplorer {
         Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId -and $_.Path -eq $explorerPath }
     }
@@ -2464,15 +2477,23 @@ function Add-MaintButton([string]$text, [string]$hint, [scriptblock]$action) {
 # запуск внешней программы в отдельном окне с проверкой результата запуска
 function Start-Tool([string]$title, [string]$file, [string]$argLine = '') {
     try {
-        if ($argLine) { Start-Process -FilePath $file -ArgumentList $argLine -ErrorAction Stop }
-        else { Start-Process -FilePath $file -ErrorAction Stop }
+        if ($file -notin 'cmd.exe','powershell.exe','cleanmgr.exe','mdsched.exe','wsreset.exe') {
+            throw ('⟦UnsupportedSetting⟧' + $file)
+        }
+        $system = [Environment]::SystemDirectory
+        if ($file -eq 'powershell.exe') { $file = 'WindowsPowerShell\v1.0\powershell.exe' }
+        if ($file -eq 'cmd.exe') { $argLine = '/d ' + $argLine }
+        $file = Join-Path $system $file
+        if ($argLine) { Start-Process -FilePath $file -WorkingDirectory $system -ArgumentList $argLine -ErrorAction Stop }
+        else { Start-Process -FilePath $file -WorkingDirectory $system -ErrorAction Stop }
         Write-Log ($title + '⟦OpenedInASeparateWindow⟧')
     } catch {
         Write-Log ('⟦CouldNotStart⟧' + $file + ': ' + $_.Exception.Message)
     }
 }
 
-$sysDrive = $env:SystemDrive
+$sysDrive = [IO.Path]::GetPathRoot([Environment]::SystemDirectory).TrimEnd('\')
+if ($sysDrive -notmatch '\A[A-Za-z]:\z') { throw '⟦UnsupportedFolder⟧' }
 $script:LastDnsLabel = ''
 function Set-DnsServers($servers, [string]$label) {
     if (-not (Ask-Yes '⟦DnsConfirm⟧')) { return }
@@ -2594,7 +2615,7 @@ Add-MaintButton '⟦ResetWinsockAndTcpIp⟧' '⟦UseToTroubleshootNetworkingRequ
             $ok = $true
             foreach ($cmd in @(@('winsock', 'reset'), @('int', 'ip', 'reset'))) {
                 $o = ''
-                try { $o = (& netsh.exe @cmd 2>&1 | Out-String).Trim() } catch { $ok = $false; $o = $_.Exception.Message }
+                try { $o = (& (Join-Path ([Environment]::SystemDirectory) 'netsh.exe') @cmd 2>&1 | Out-String).Trim() } catch { $ok = $false; $o = $_.Exception.Message }
                 if ($LASTEXITCODE -ne 0) { $ok = $false }
                 foreach ($ln in ($o -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
             }
@@ -2645,7 +2666,7 @@ Add-MaintButton '⟦PowerEfficiencyReport⟧' '⟦RunsA15SecondAnalysisAnd⟧' {
     Start-Bg -Title '⟦AnalyzingPowerUse15Seconds⟧' -Data @{ File = $script:EnergyFile } -Work {
         param($Req)
         try {
-            $o = (& powercfg.exe /energy /output $Req.File /duration 15 2>&1 | Out-String).Trim()
+            $o = (& (Join-Path ([Environment]::SystemDirectory) 'powercfg.exe') /energy /output $Req.File /duration 15 2>&1 | Out-String).Trim()
             foreach ($ln in ($o -split "`r?`n")) { if ($ln.Trim()) { Write-Log ('  ' + $ln.Trim()) } }
         } catch { Write-Log ('⟦Error⟧' + $_.Exception.Message) }
     } -OnDone {
@@ -2672,7 +2693,7 @@ $tabTips.Controls.Add($tips)
 # ==========================================================================
 #  НОВОЕ: поиск файлов (крупные файлы, дубликаты)
 # ==========================================================================
-$script:ProtectedRoots = @($env:ProgramData, $env:windir, $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:SystemDrive '$Recycle.Bin'), (Join-Path $env:SystemDrive 'System Volume Information')) | Where-Object { $_ }
+$script:ProtectedRoots = @(([Environment]::GetFolderPath('CommonApplicationData')), ([Environment]::GetFolderPath('Windows')), $env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path ($sysDrive + '\') '$Recycle.Bin'), (Join-Path ($sysDrive + '\') 'System Volume Information')) | Where-Object { $_ }
 
 function Test-Protected([string]$path) {
     return [WinOptimizer.FileSearch]::IsProtected($path,$script:ProtectedRoots)
@@ -2813,7 +2834,7 @@ $btnLfPermanent.Add_Click({ Remove-LargeSelected -Permanent })
 $btnLfDel.Add_Click({ Remove-LargeSelected })
 $btnLfShow.Add_Click({
     if ($lvL.SelectedItems.Count -gt 0) {
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $lvL.SelectedItems[0].Tag.Path + '"')
+        Start-Process -FilePath (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('/select,"' + $lvL.SelectedItems[0].Tag.Path + '"')
     }
 })
 
@@ -2870,7 +2891,7 @@ $btnDupPermanent.Add_Click({ Remove-DupSelected -Permanent })
 $btnDupDel.Add_Click({ Remove-DupSelected })
 $btnDupShow.Add_Click({
     if ($lvD.SelectedItems.Count -gt 0) {
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $lvD.SelectedItems[0].Tag.Path + '"')
+        Start-Process -FilePath (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('/select,"' + $lvD.SelectedItems[0].Tag.Path + '"')
     }
 })
 
@@ -3466,7 +3487,7 @@ function Get-DiagRows {
 
     # 6. Питание
     try {
-        $plan = ((powercfg /getactivescheme) -join ' ')
+        $plan = ((Invoke-PowerCfg @('/getactivescheme')) -join ' ')
         $hasBattery = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
         $name = if ($plan -match '\(([^)]+)\)') { $Matches[1] } else { $plan }
         if ($plan -match '(?i)saver|Экономи') { Add-Diag '⟦PowerPlan⟧' 'bad' $name '⟦PowerSaverLimitsCpuFrequencyConsider⟧' }
@@ -3629,7 +3650,7 @@ function Get-HwProfile {
         $hw.OsName = [string]$os.Caption
         $hw.OsBuild = [int]$os.BuildNumber
     } catch {}
-    try { $hw.PowerPlan = ((powercfg /getactivescheme) -join ' ') } catch {}
+    try { $hw.PowerPlan = ((Invoke-PowerCfg @('/getactivescheme')) -join ' ') } catch {}
 
     $l = New-Object System.Collections.ArrayList
     $pf86 = ${env:ProgramFiles(x86)}
@@ -3806,7 +3827,7 @@ function Get-WinSatScores {
 function Invoke-WinSat {
     $res = @{ Cancelled = $false; Error = '' }
     try {
-        $p = Start-Process -FilePath 'winsat.exe' -ArgumentList 'formal' -WindowStyle Hidden -PassThru
+        $p = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'winsat.exe') -ArgumentList 'formal' -WindowStyle Hidden -PassThru
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while (-not $p.HasExited) {
             if ($script:Sync.Cancel) {
@@ -3988,7 +4009,13 @@ function Invoke-ApplyChanges($changes) {
     $lines = $shown -join "`n"
     if (-not (Ask-Yes ("⟦ChangesChangesCountNNLinesPart1⟧$($changes.Count)`n`n$lines⟦ChangesChangesCountNNLinesPart3⟧"))) { return }
     if (@($changes | Where-Object { $_[1] -and $_[0].Id -eq 'hiber' }).Count -and -not (Ask-Yes '⟦ConfirmHibernation⟧')) { return }
-    $journal = Read-TweakJournal
+    try { $journal = Read-TweakJournal }
+    catch {
+        Write-Log ('⟦Error⟧' + $_.Exception.Message)
+        Show-Msg '⟦JournalMismatch⟧' 'Error'
+        return
+    }
+    if ($journal.Pending) { Show-Msg '⟦UndoPending⟧' 'Warning'; return }
     if (@($changes | Where-Object { -not $_[1] -and -not $journal.Baseline.ContainsKey($_[0].Id) }).Count -and -not (Ask-Yes '⟦ConfirmLegacy⟧')) { return }
     $risky = @($changes | Where-Object { $_[1] -and $_[0].Risk -eq '⟦High⟧' })
     if ($risky.Count -gt 0) {
@@ -4076,7 +4103,7 @@ function Remove-Apps {
 
 function Invoke-LargeSearch {
     $root = $txtLf.Text.Trim()
-    if (Test-Protected $root) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
+    if (-not [WinOptimizer.FileSearch]::CanScan($root,$script:ProtectedRoots)) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
     $lvL.Items.Clear()
     $lblLfStat.Text = ''
     Write-Log ('⟦LargeFileSearch⟧' + $root)
@@ -4124,7 +4151,7 @@ function Clear-DuplicateResults {
 
 function Invoke-DupSearch {
     $root = $txtDup.Text.Trim()
-    if (Test-Protected $root) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
+    if (-not [WinOptimizer.FileSearch]::CanScan($root,$script:ProtectedRoots)) { Show-Msg '⟦UnsupportedFolder⟧' 'Warning'; return }
     Clear-DuplicateResults
     $lblDupStat.Text = ''
     Write-Log ('⟦DuplicateSearch⟧' + $root)
@@ -4280,6 +4307,7 @@ function Start-FileRemoval($selection, [bool]$duplicates, [bool]$permanent) {
                 [WinOptimizer.FileSearch]::Remove($row.Entry,$row.Retained,$row.Hash,$script:ProtectedRoots,$Sync,$Req.Permanent)
                 $done[$row.Path] = $true
             } catch {
+                if ($Sync.Cancel -and $_.Exception.GetBaseException() -is [OperationCanceledException]) { break }
                 $failed++
                 if ($Req.Duplicates) { $blocked[$row.GroupId]=$true }
                 Write-Log ($(if ($Req.Permanent) {'⟦DeleteFailed⟧'} else {'⟦CouldNotRecycle⟧'}) + $row.Path + ': ' + $_.Exception.GetBaseException().Message)

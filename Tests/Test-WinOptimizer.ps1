@@ -225,7 +225,7 @@ public static extern bool CreateHardLinkW(string path, string existingFile, IntP
         function Restore-ValueSnapshot($value) { $script:Delay=$value }
         function Get-TweakSnapshot { @{Start=3;Running=$script:SvcRunning} }
         $t=@{Id='diagtrack';Svc='DiagTrack'}
-        Restore-TweakSnapshot $t @{Id='diagtrack';Start=3;Running=$false;Delay=@{Exists=$true;Value=0}}
+        Restore-TweakSnapshot $t @{Id='diagtrack';Start=3;Running=$false;Delay=@{Path='HKLM:\SYSTEM\CurrentControlSet\Services\DiagTrack';Name='DelayedAutoStart';Exists=$true;Kind='DWord';Value=0;Missing=@()}}
         Assert ($script:SvcMode -eq 'Manual' -and -not $script:SvcRunning -and $script:Delay.Exists) 'DiagTrack restores manual, stopped and delayed-start metadata (test double)'
     }
     & powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File $main -SmokeTest
