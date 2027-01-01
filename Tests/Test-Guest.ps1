@@ -101,7 +101,13 @@ try {
         $backup=Join-Path $runFolder 'test-backup.bin'
         $rejected=Join-Path $runFolder 'test-rejected.bin'
         [IO.File]::WriteAllText($copy,'original')
-        Copy-Item $exe $incoming
+        Copy-Item -LiteralPath $exe -Destination $incoming
+        # A DVD source can propagate ReadOnly. Only the disposable replacement must be writable.
+        $fixture=Get-Item -LiteralPath $incoming
+        if ($fixture.IsReadOnly) {
+            Report-Guest 'Temporary replacement inherited ReadOnly from source'
+            $fixture.IsReadOnly=$false
+        }
         $beforeHash=(Get-FileHash $copy).Hash
         [IO.File]::Replace($incoming,$copy,$backup)
         try { Assert-Guest ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'Temporary replacement' }
@@ -333,7 +339,8 @@ try {
         foreach ($id in $ids) {
             if ($saved.Before.$id -cne (Get-GuestFingerprint $byId[$id])) { throw "Restore mismatch $id" }
         }
-        Assert-Guest (!(Read-TweakJournal).Last.Count) "Restored $($ids.Count) after restart"
+        $restored=Read-TweakJournal
+        Assert-Guest (!$restored.Pending -and !$restored.Last.Count -and !$restored.Baseline.Count) "Restored $($ids.Count) after restart"
         Test-GuestHealth 'After undo'
         if ($missed.Count) {Report-Guest "FAIL reboot persistence $missed"}
     }
