@@ -1,0 +1,103 @@
+PROFILE 2027-01-02T12:15:00 Prepare starting WOLAB11
+PROFILE 2027-01-02T12:15:08 Application log baseline #328
+PROFILE 2027-01-02T12:15:08 Microsoft Windows 11 Enterprise Evaluation 10.0.26300 PowerShell 5.1.26100.9444
+PROFILE 2027-01-02T12:15:09 EXE SHA256 43EBCB59574E4FAAC49A4F9C80957000C33BDD2370746D29FE78DEDCBB60E195
+PROFILE 2027-01-02T12:16:06 Running: Taskmgr=1420, Notepad=5448, TweakDock=6036
+PROFILE 2027-01-02T12:16:06 PASS Normal startup DPI 144
+PROFILE 2027-01-02T12:16:08 Baseline NcbService=Running
+PROFILE 2027-01-02T12:16:08 PASS Baseline Explorer=3948, taskbar, folder, applications
+PROFILE 2027-01-02T12:16:09 PASS ProgramData sound files
+PROFILE 2027-01-02T12:16:09 PASS Spooler protected
+PROFILE 2027-01-02T12:16:09 PASS WSearch protected
+PROFILE 2027-01-02T12:16:10 PASS LanmanServer protected
+PROFILE 2027-01-02T12:16:10 Profile level 1 (15) dopt edge faststart menudelay tele ads adid websearch copilot widgets endtask fileext launchto noautoreboot activity
+PROFILE 2027-01-02T12:16:11 Excluded AJRouter absent
+PROFILE 2027-01-02T12:16:12 Excluded Fax absent
+PROFILE 2027-01-02T12:16:12 Before boot=639344887635000000 WinDefend=True/DWord/2,wuauserv=True/DWord/3,BITS=True/DWord/2,NcbService=True/DWord/3,Spooler=True/DWord/2,WSearch=True/DWord/2,LanmanServer=True/DWord/2,mpssvc=True/DWord/2,UAC=True/DWord/1
+PROFILE 2027-01-02T12:16:13 Before dopt ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization","DODownloadMode",false]
+PROFILE 2027-01-02T12:16:14 Before edge ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge","StartupBoostEnabled",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge","BackgroundModeEnabled",false]
+PROFILE 2027-01-02T12:16:14 Before faststart ["HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power","HiberbootEnabled",true,"DWord",1]
+PROFILE 2027-01-02T12:16:14 Before menudelay ["HKCU:\\Control Panel\\Desktop","MenuShowDelay",true,"String","400"]
+PROFILE 2027-01-02T12:16:15 Before tele ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection","AllowTelemetry",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\SQMClient\\Windows","CEIPEnable",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat","AITEnable",false]
+PROFILE 2027-01-02T12:16:15 Before ads ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338389Enabled",true,"DWord",1]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338387Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338393Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-353694Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-353696Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-310093Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SystemPaneSuggestionsEnabled",true,"DWord",1]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SilentInstalledAppsEnabled",true,"DWord",1]
+PROFILE 2027-01-02T12:16:16 Before adid ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo","Enabled",true,"DWord",0]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy","TailoredExperiencesWithDiagnosticDataEnabled",true,"DWord",2]
+PROFILE 2027-01-02T12:16:16 Before websearch ["HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer","DisableSearchBoxSuggestions",false]
+PROFILE 2027-01-02T12:16:17 Before copilot ["HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot","TurnOffWindowsCopilot",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot","TurnOffWindowsCopilot",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","ShowCopilotButton",false]
+PROFILE 2027-01-02T12:16:17 Before widgets ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh","AllowNewsAndInterests",false]
+PROFILE 2027-01-02T12:16:18 Before endtask ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\TaskbarDeveloperSettings","TaskbarEndTask",false]
+PROFILE 2027-01-02T12:16:18 Before fileext ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","HideFileExt",true,"DWord",1]
+PROFILE 2027-01-02T12:16:19 Before launchto ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","LaunchTo",false]
+PROFILE 2027-01-02T12:16:19 Before noautoreboot ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU","NoAutoRebootWithLoggedOnUsers",false]
+PROFILE 2027-01-02T12:16:20 Before activity ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","EnableActivityFeed",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","PublishUserActivities",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","UploadUserActivities",false]
+PROFILE 2027-01-02T12:16:22 FAILED Prepare ⟦VolatileState⟧MapsBroker at Get-TweakSnapshot, F:\Core\TweakState.ps1: line 61
+at Get-GuestFingerprint, F:\Tests\Test-Guest.ps1: line 210
+at Invoke-GuestProfileCycle, F:\Tests\Test-Guest.ps1: line 306
+at <ScriptBlock>, F:\Tests\Test-Guest.ps1: line 432
+at <ScriptBlock>, F:\audit.ps1: line 14
+PROFILE 2027-01-02T12:17:03 Prepare starting WOLAB11
+PROFILE 2027-01-02T12:17:07 Application log baseline #332
+PROFILE 2027-01-02T12:17:07 Microsoft Windows 11 Enterprise Evaluation 10.0.26300 PowerShell 5.1.26100.9444
+PROFILE 2027-01-02T12:17:08 EXE SHA256 43EBCB59574E4FAAC49A4F9C80957000C33BDD2370746D29FE78DEDCBB60E195
+PROFILE 2027-01-02T12:17:48 Running: Taskmgr=7856, Notepad=3880, TweakDock=7764
+PROFILE 2027-01-02T12:17:49 PASS Normal startup DPI 144
+PROFILE 2027-01-02T12:17:49 Baseline NcbService=Running
+PROFILE 2027-01-02T12:17:50 PASS Baseline Explorer=3948, taskbar, folder, applications
+PROFILE 2027-01-02T12:17:51 PASS ProgramData sound files
+PROFILE 2027-01-02T12:17:51 PASS Spooler protected
+PROFILE 2027-01-02T12:17:51 PASS WSearch protected
+PROFILE 2027-01-02T12:17:52 PASS LanmanServer protected
+PROFILE 2027-01-02T12:17:54 Profile level 1 (15) dopt edge faststart menudelay tele ads adid websearch copilot widgets endtask fileext launchto noautoreboot activity
+PROFILE 2027-01-02T12:17:54 Excluded AJRouter absent
+PROFILE 2027-01-02T12:17:55 Excluded Fax absent
+PROFILE 2027-01-02T12:17:55 Before boot=639344887635000000 WinDefend=True/DWord/2,wuauserv=True/DWord/3,BITS=True/DWord/2,NcbService=True/DWord/3,Spooler=True/DWord/2,WSearch=True/DWord/2,LanmanServer=True/DWord/2,mpssvc=True/DWord/2,UAC=True/DWord/1
+PROFILE 2027-01-02T12:17:56 Before dopt ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DeliveryOptimization","DODownloadMode",false]
+PROFILE 2027-01-02T12:17:56 Before edge ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge","StartupBoostEnabled",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge","BackgroundModeEnabled",false]
+PROFILE 2027-01-02T12:17:57 Before faststart ["HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power","HiberbootEnabled",true,"DWord",1]
+PROFILE 2027-01-02T12:17:57 Before menudelay ["HKCU:\\Control Panel\\Desktop","MenuShowDelay",true,"String","400"]
+PROFILE 2027-01-02T12:17:58 Before tele ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection","AllowTelemetry",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\SQMClient\\Windows","CEIPEnable",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat","AITEnable",false]
+PROFILE 2027-01-02T12:17:58 Before ads ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338389Enabled",true,"DWord",1]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338387Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-338393Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-353694Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-353696Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SubscribedContent-310093Enabled",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SystemPaneSuggestionsEnabled",true,"DWord",1]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager","SilentInstalledAppsEnabled",true,"DWord",1]
+PROFILE 2027-01-02T12:17:59 Before adid ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo","Enabled",true,"DWord",0]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy","TailoredExperiencesWithDiagnosticDataEnabled",true,"DWord",2]
+PROFILE 2027-01-02T12:17:59 Before websearch ["HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer","DisableSearchBoxSuggestions",false]
+PROFILE 2027-01-02T12:18:00 Before copilot ["HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot","TurnOffWindowsCopilot",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot","TurnOffWindowsCopilot",false]|["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","ShowCopilotButton",false]
+PROFILE 2027-01-02T12:18:00 Before widgets ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Dsh","AllowNewsAndInterests",false]
+PROFILE 2027-01-02T12:18:01 Before endtask ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\TaskbarDeveloperSettings","TaskbarEndTask",false]
+PROFILE 2027-01-02T12:18:01 Before fileext ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","HideFileExt",true,"DWord",1]
+PROFILE 2027-01-02T12:18:02 Before launchto ["HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced","LaunchTo",false]
+PROFILE 2027-01-02T12:18:03 Before noautoreboot ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU","NoAutoRebootWithLoggedOnUsers",false]
+PROFILE 2027-01-02T12:18:03 Before activity ["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","EnableActivityFeed",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","PublishUserActivities",false]|["HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\System","UploadUserActivities",false]
+PROFILE 2027-01-02T12:18:04 Before svc_MapsBroker 2/True/DWord/1/False/Automatic/Stopped
+PROFILE 2027-01-02T12:18:05 Applying 16 settings dopt edge faststart menudelay tele ads adid websearch copilot widgets endtask fileext launchto noautoreboot activity svc_MapsBroker
+PROFILE 2027-01-02T12:18:15 Applied svc_MapsBroker SCM=Disabled/Stopped
+PROFILE 2027-01-02T12:18:16 PASS Applied verified 16 targets
+PROFILE 2027-01-02T12:18:22 Before restart NcbService=Running
+PROFILE 2027-01-02T12:18:23 PASS Before restart Explorer=3948, taskbar, folder, applications
+PROFILE 2027-01-02T12:18:25 Ready for manual guest restart
+PROFILE 2027-01-02T12:18:27 Prepare completed
+PROFILE 2027-01-02T12:20:28 Restore starting WOLAB11
+PROFILE 2027-01-02T12:20:36 Application log baseline #352
+PROFILE 2027-01-02T12:20:36 Microsoft Windows 11 Enterprise Evaluation 10.0.26300 PowerShell 5.1.26100.9444
+PROFILE 2027-01-02T12:20:36 EXE SHA256 43EBCB59574E4FAAC49A4F9C80957000C33BDD2370746D29FE78DEDCBB60E195
+PROFILE 2027-01-02T12:21:24 Running: Taskmgr=6100, Notepad=4168, TweakDock=4052
+PROFILE 2027-01-02T12:21:25 PASS Normal startup DPI 144
+PROFILE 2027-01-02T12:21:26 Baseline NcbService=Running
+PROFILE 2027-01-02T12:21:27 PASS Baseline Explorer=376, taskbar, folder, applications
+PROFILE 2027-01-02T12:21:27 PASS ProgramData sound files
+PROFILE 2027-01-02T12:21:28 PASS Spooler protected
+PROFILE 2027-01-02T12:21:28 PASS WSearch protected
+PROFILE 2027-01-02T12:21:28 PASS LanmanServer protected
+PROFILE 2027-01-02T12:21:29 Profile level 1 (15) dopt edge faststart menudelay tele ads adid websearch copilot widgets endtask fileext launchto noautoreboot activity
+PROFILE 2027-01-02T12:21:30 Boot 639344887635000000 -> 639344891105000000
+PROFILE 2027-01-02T12:21:30 Restarted svc_MapsBroker SCM=Disabled/Stopped
+PROFILE 2027-01-02T12:21:31 PASS Restarted verified 16 targets
+PROFILE 2027-01-02T12:21:31 After restart NcbService=Running
+PROFILE 2027-01-02T12:21:31 PASS After restart Explorer=376, taskbar, folder, applications
+PROFILE 2027-01-02T12:21:37 Restored svc_MapsBroker 2/True/DWord/1/False/Automatic/Stopped
+PROFILE 2027-01-02T12:21:38 PASS Restored 16 after restart, all original values verified, journal empty
+PROFILE 2027-01-02T12:21:39 PASS Protected startup types and UAC unchanged
+PROFILE 2027-01-02T12:21:39 After undo NcbService=Running
+PROFILE 2027-01-02T12:21:39 PASS After undo Explorer=376, taskbar, folder, applications
+PROFILE 2027-01-02T12:21:55 Final NcbService=Running
+PROFILE 2027-01-02T12:21:55 PASS Final Explorer=376, taskbar, folder, applications
+PROFILE 2027-01-02T12:21:55 Application log end #353
+PROFILE 2027-01-02T12:21:57 PASS No new Application Error, Hang, WER or .NET crash events
+PROFILE 2027-01-02T12:21:59 Restore completed
