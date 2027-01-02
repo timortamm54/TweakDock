@@ -212,10 +212,31 @@ public static extern bool CreateHardLinkW(string path, string existingFile, IntP
         function Get-ValueSnapshot { return @{Exists=$true; Value=48; Kind='DWord'} }
         function Set-Reg { }
         function Restore-ValueSnapshot($snapshot) { $script:RestoredFrequency=$snapshot }
-        function Get-ComputerRestorePoint { }
-        function Checkpoint-Computer { throw 'simulated failure' }
+        function Get-CimInstance {
+            if ($script:RestoredFrequency) { return @{Description='test';SequenceNumber=$script:sequence} }
+            @{Description='test';SequenceNumber=5}
+        }
+        function Invoke-CimMethod($OperationTimeoutSec,$Arguments,$MethodName) {
+            $script:deadline=$OperationTimeoutSec
+            if ($script:mode -eq 'timeout') { throw 'simulated timeout' }
+            if ($script:mode -eq 'refused') { return @{ReturnValue=1} }
+            @{ReturnValue=0}
+        }
+        $script:mode='timeout'
         Assert (-not (New-RestorePoint 'test')) 'Restore point failure reported'
-        Assert ($script:RestoredFrequency.Value -eq 48 -and $script:RestoredFrequency.Exists) 'Frequency restored in finally after exception'
+        Assert ($script:deadline -eq 120 -and $script:RestoredFrequency.Value -eq 48 -and $script:RestoredFrequency.Exists) 'Bounded request restores frequency after exception'
+        $script:mode='refused'
+        $script:RestoredFrequency=$null
+        Assert (-not (New-RestorePoint 'test') -and $script:RestoredFrequency.Value -eq 48) 'Nonzero provider status refused'
+        $script:mode='created'
+        $script:RestoredFrequency=$null
+        $script:sequence=6
+        Assert (New-RestorePoint 'test') 'New sequence verified after restoring frequency'
+        $script:RestoredFrequency=$null
+        $script:sequence=5
+        $script:Sync.Cancel=$true
+        try { Assert (-not (New-RestorePoint 'test')) 'Matching old point is insufficient' }
+        finally { $script:Sync.Cancel=$false }
     }
     & {
         $script:SvcMode='Disabled'; $script:SvcRunning=$true; $script:Delay=$null

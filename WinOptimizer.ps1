@@ -275,16 +275,31 @@ function New-RestorePoint([string]$desc) {
     $restoreFailed = $false
     try {
         $snapshot = Get-ValueSnapshot $path $name
-        $previous = @(Get-ComputerRestorePoint -ErrorAction Stop | ForEach-Object SequenceNumber)
+        # Checkpoint-Computer can keep polling long after VSS has failed. Use
+        # the same local provider with a deadline and verify the actual list.
+        $provider = @{ Namespace='root/default'; ClassName='SystemRestore'; ErrorAction='Stop' }
+        $previous = @(Get-CimInstance @provider -OperationTimeoutSec 10 | ForEach-Object SequenceNumber)
         try {
             Set-Reg $path $name 0
-            Checkpoint-Computer -Description $desc -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
-            $created = @(Get-ComputerRestorePoint -ErrorAction Stop | Where-Object { $_.Description -eq $desc -and $_.SequenceNumber -notin $previous })
-            if (-not $created.Count) { throw '⟦WindowsDidNotConfirmCreationOf⟧' }
+            $argsForPoint = @{ Description=$desc; RestorePointType=[uint32]12; EventType=[uint32]100 }
+            $result = Invoke-CimMethod @provider -MethodName CreateRestorePoint -Arguments $argsForPoint -OperationTimeoutSec 120
+            if ($null -eq $result.ReturnValue -or $result.ReturnValue -ne 0) {
+                throw ("⟦WindowsDidNotConfirmCreationOf⟧ (SystemRestore: $($result.ReturnValue))")
+            }
         } finally {
             try { Restore-ValueSnapshot $snapshot }
             catch { $restoreFailed = $true; throw }
         }
+        # Success from the provider alone can also mean Windows skipped the point.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $created = @(Get-CimInstance @provider -OperationTimeoutSec 10 | Where-Object {
+                $_.Description -ceq $desc -and $null -ne $_.SequenceNumber -and $_.SequenceNumber -notin $previous
+            })
+            if ($created.Count) { break }
+            if ($Sync.Cancel -or $timer.Elapsed.TotalSeconds -ge 20) { throw '⟦WindowsDidNotConfirmCreationOf⟧' }
+            Start-Sleep -Milliseconds 500
+        } while ($true)
         Write-Log "⟦RestorePointCreatedDescPart1⟧$desc"
         return $true
     } catch {
@@ -4026,7 +4041,7 @@ function Invoke-ApplyChanges($changes) {
     foreach ($c in $changes) {
         $list += @{ T = (ConvertTo-PlainTweak $c[0]); Enable = [bool]$c[1]; Name = [string]$c[0].Name; Explorer = [bool]$c[0].Explorer; Reboot = [bool]$c[0].Reboot }
     }
-    # этап 1: точка восстановления (в фоне, может занять до минуты)
+    # этап 1: точка восстановления (в фоне, с проверкой результата)
     Start-Bg -Title '⟦CreatingARestorePoint⟧' -Data @{ Changes=$list; Desc = ('⟦Winoptimizer520⟧' + (Get-Date -Format 'yyyy-MM-dd HH:mm')) } -Work {
         param($Req)
         $Sync.Result = @{ Ready = [bool](New-RestorePoint $Req.Desc); Changes = $Req.Changes }
