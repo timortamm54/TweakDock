@@ -1,4 +1,4 @@
-# Сборка TweakDock 1.1
+# Сборка TweakDock 1.1.1
 
 Запускайте сборку из доверенной папки проекта в интерактивном сеансе Windows с доступом к рабочему столу. Используйте 64-разрядный Windows PowerShell 5.1 (`powershell.exe`), Windows Forms, .NET Framework и [PS2EXE](https://github.com/MScholtes/PS2EXE) 1.0.18. PowerShell 7 не используется. Закройте прошлый EXE, если собираете поверх него.
 

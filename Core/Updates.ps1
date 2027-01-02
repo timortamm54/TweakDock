@@ -1,5 +1,5 @@
 ﻿# Windows PowerShell 5.1. Only public GitHub endpoints, no credentials or installer.
-$script:AppVersion = '1.1.0'
+$script:AppVersion = '1.1.1'
 function Convert-ReleaseVersion([string]$tag) {
     if ($tag -cnotmatch '\Av?(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})(?:-[rR][cC]\.?([1-9]\d{0,7}))?\z') { return }
     $revision = if ($Matches[4]) { [int]$Matches[4] } else { [int]::MaxValue }
@@ -48,7 +48,7 @@ function Read-ReleaseBytes([uri]$uri,[int]$limit) {
     $handler.UseCookies=$false
     if ($handler.PSObject.Properties['SslProtocols']) { $handler.SslProtocols=[Security.Authentication.SslProtocols]::Tls12 }
     $client=[Net.Http.HttpClient]::new($handler)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd('TweakDock/1.1')
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("TweakDock/$script:AppVersion")
     $client.MaxResponseContentBufferSize=$limit
     $timeout=[Threading.CancellationTokenSource]::new()
     $timeout.CancelAfter($(if ($uri.Host -eq 'api.github.com') {10000} else {60000}))
@@ -141,7 +141,7 @@ function Start-UpdateRequest($asset=$null) {
         foreach ($name in 'Convert-ReleaseVersion','Select-OptimizerRelease','Read-ReleaseBytes','Save-OptimizerArchive','Invoke-UpdateRequest') {
             [void]$ps.AddScript("function $name {"+(Get-Command $name -CommandType Function).Definition+"}")
         }
-        [void]$ps.AddScript('param($v,$a) $ErrorActionPreference="Stop"; Invoke-UpdateRequest $v $a').AddArgument($script:AppVersion).AddArgument($asset)
+        [void]$ps.AddScript('param($v,$a) $script:AppVersion=$v; $ErrorActionPreference="Stop"; Invoke-UpdateRequest $v $a').AddArgument($script:AppVersion).AddArgument($asset)
         $script:UpdateJob=@{PS=$ps; Handle=$ps.BeginInvoke(); Download=[bool]$asset}
         $updateTimer.Start()
     } catch { $ps.Dispose(); Write-Log '⟦UpdateUnavailable⟧'; if ($asset) { Show-ManualUpdate '⟦UpdateRejected⟧' } }

@@ -8,9 +8,9 @@
 
 <p align="center">
   <a href="https://timortamm54.github.io/TweakDock/"><strong>Официальный сайт TweakDock</strong></a> &nbsp; · &nbsp;
-  <a href="https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0.zip"><strong>Скачать ZIP · v1.1.0</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/timortamm54/TweakDock/releases/download/v1.1.1/TweakDock-1.1.1.zip"><strong>Скачать ZIP · v1.1.1</strong></a> &nbsp; · &nbsp;
   <a href="https://github.com/timortamm54/TweakDock/releases/latest">Последний релиз</a> &nbsp; · &nbsp;
-  <a href="https://github.com/timortamm54/TweakDock/releases/tag/v1.1.0#:~:text=%D0%A7%D1%82%D0%BE%20%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE"><strong>Что проверено и ограничения</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/timortamm54/TweakDock/releases/tag/v1.1.1#:~:text=%D0%A7%D1%82%D0%BE%20%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE"><strong>Что проверено и ограничения</strong></a> &nbsp; · &nbsp;
   <a href="#english">English</a> &nbsp; · &nbsp;
   <a href="LICENSE">MIT</a>
 </p>
@@ -22,7 +22,7 @@
 ## Быстрый старт
 
 1. Откройте **[последний выпуск](https://github.com/timortamm54/TweakDock/releases/latest)**. В разделе **Assets** скачайте ZIP с программой, без `-source` в имени.
-2. Распакуйте архив в отдельную папку и запустите **`TweakDock.exe`**. Программа запрашивает права администратора. У версии 1.1.0 нет цифровой подписи. Сверить SHA-256 можно на [странице выпуска](https://github.com/timortamm54/TweakDock/releases/tag/v1.1.0).
+2. Распакуйте архив в отдельную папку и запустите **`TweakDock.exe`**. Программа запрашивает права администратора. У версии 1.1.1 нет цифровой подписи. Сверить SHA-256 можно на [странице выпуска](https://github.com/timortamm54/TweakDock/releases/tag/v1.1.1).
 3. Начните с **«Диагностики»** или **«Анализа ПК»**. Перед изменением настроек просмотрите выбранные пункты, сохраните важные данные и создайте точку восстановления.
 
 > **Переход с WinOptimizer.** Закройте старую программу и запустите TweakDock из новой папки. Установка выполняется вручную. Настройки, журнал и данные отката остаются в `%ProgramData%\WinOptimizer`.
@@ -59,19 +59,19 @@
 
 ## Исходники и документация
 
-Для версии **1.1.0** используйте [исходники по тегу](https://github.com/timortamm54/TweakDock/tree/v1.1.0) или [архив исходников](https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0-source.zip).
+Для версии **1.1.1** используйте [исходники по тегу](https://github.com/timortamm54/TweakDock/tree/v1.1.1) или [архив исходников](https://github.com/timortamm54/TweakDock/releases/download/v1.1.1/TweakDock-1.1.1-source.zip).
 
 Для запуска из исходников распакуйте весь архив и откройте `Run_Optimizer.bat`. Требуется Windows PowerShell 5.1.
 
-[Руководство](https://github.com/timortamm54/TweakDock/blob/v1.1.0/USAGE.md) · [Сборка EXE](https://github.com/timortamm54/TweakDock/blob/v1.1.0/BUILD.md) · [История изменений](https://github.com/timortamm54/TweakDock/blob/v1.1.0/CHANGELOG.md) · [Сообщить об ошибке](https://github.com/timortamm54/TweakDock/issues)
+[Руководство](https://github.com/timortamm54/TweakDock/blob/v1.1.1/USAGE.md) · [Сборка EXE](https://github.com/timortamm54/TweakDock/blob/v1.1.1/BUILD.md) · [История изменений](https://github.com/timortamm54/TweakDock/blob/v1.1.1/CHANGELOG.md) · [Сообщить об ошибке](https://github.com/timortamm54/TweakDock/issues)
 
 ## English
 
 **TweakDock**, formerly WinOptimizer, helps you check Windows 10 and 11, find large and duplicate files, manage startup apps and review system tweaks before applying them.
 
-**[Download the latest release](https://github.com/timortamm54/TweakDock/releases/latest)** · [Download v1.1.0 ZIP](https://github.com/timortamm54/TweakDock/releases/download/v1.1.0/TweakDock-1.1.0.zip) · [Source code for v1.1.0](https://github.com/timortamm54/TweakDock/tree/v1.1.0)
+**[Download the latest release](https://github.com/timortamm54/TweakDock/releases/latest)** · [Download v1.1.1 ZIP](https://github.com/timortamm54/TweakDock/releases/download/v1.1.1/TweakDock-1.1.1.zip) · [Source code for v1.1.1](https://github.com/timortamm54/TweakDock/tree/v1.1.1)
 
-1. Close WinOptimizer if it is running. Extract the application ZIP to a new folder and run **`TweakDock.exe`** as administrator. Version 1.1.0 is unsigned. The release page lists SHA-256 checksums.
+1. Close WinOptimizer if it is running. Extract the application ZIP to a new folder and run **`TweakDock.exe`** as administrator. Version 1.1.1 is unsigned. The release page lists SHA-256 checksums.
 2. Scroll down on the home page and select **English** next to the sound toggle. Your choice is saved.
 3. Review the selected changes, back up important files and create a restore point. Undo applies to the last batch of tweaks. It cannot recover deleted files, removed apps or startup changes.
 

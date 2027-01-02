@@ -51,7 +51,7 @@ try {
     [void][Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
     [IO.File]::WriteAllText($inputScript,$source,(New-Object Text.UTF8Encoding($true)))
-    & $compiler -inputFile $inputScript -outputFile $candidate -noConsole -STA -requireAdmin -supportOS -DPIAware -title TweakDock -product TweakDock -company Timortamm -version '1.1.0.0'
+    & $compiler -inputFile $inputScript -outputFile $candidate -noConsole -STA -requireAdmin -supportOS -DPIAware -title TweakDock -product TweakDock -company Timortamm -version '1.1.1.0'
     if (-not (Test-Path -LiteralPath $candidate -PathType Leaf) -or (Get-Item -LiteralPath $candidate).Length -lt 4096) { throw 'Compiler produced no usable executable.' }
     [IO.File]::Delete($inputScript)
     if ($StageForGuest) {

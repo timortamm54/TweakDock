@@ -4,6 +4,17 @@ $ErrorActionPreference='Stop'
 function New-TestRelease($tag,$rc=$false,$draft=$false) {
     return @{tag_name=$tag;prerelease=$rc;draft=$draft;assets=@();body='- Fix'}
 }
+$patch=New-TestRelease 'v1.1.1'
+if ((Select-OptimizerRelease $patch '1.1.0').Tag -ne 'v1.1.1' -or
+    (Select-OptimizerRelease $patch $script:AppVersion)) {throw 'Patch version selection'}
+$repo=Split-Path $PSScriptRoot -Parent
+$build=[IO.File]::ReadAllText((Join-Path $repo 'Build-Exe.ps1'))
+if (!$build.Contains("-version '$script:AppVersion.0'")) {throw 'Build version mismatch'}
+foreach ($lang in 'ru','en') {
+    $caption=(Get-Content (Join-Path $repo "Locales/$lang.json") -Raw -Encoding UTF8 | ConvertFrom-Json).Version11
+    if (!$caption.EndsWith(" $script:AppVersion")) {throw "UI version mismatch $lang"}
+}
+Write-Output 'PASS patch upgrade and version consistency'
 $versions=@((New-TestRelease 'v1.1.0'),(New-TestRelease 'v1.1.0-rc.2' $true),(New-TestRelease 'v2.0.0' $false $true),(New-TestRelease 'v1.2.0-rc.1' $true),(New-TestRelease 'v1.2.3' $true),(New-TestRelease 'v1.0.1'))
 foreach ($case in @(
     @('1.0.0','v1.1.0'),@('1.1.0',$null),@('1.1.1',$null),@('1.1.0-rc.1','v1.2.0-rc.1')
