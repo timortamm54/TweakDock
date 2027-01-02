@@ -1,6 +1,6 @@
 ﻿# Windows PowerShell 5.1. Run only on a fresh snapshot of the isolated VirtualBox guest.
 [CmdletBinding()]
-param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck,[switch]$OnlyUI,
+param([switch]$RunOnDisposableGuest,[switch]$IncludeSystemProfile,[switch]$ReleaseCheck,[switch]$OnlyUI,[switch]$SafeProfileCycle,
     [ValidateSet('Normal','Prepare','Restore')][string]$RebootStage='Normal',
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedExeSha256)
 $ErrorActionPreference = 'Stop'
@@ -12,6 +12,9 @@ if (-not $RunOnDisposableGuest -or $env:COMPUTERNAME -notin 'WOLAB10','WOLAB11' 
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess) { throw 'Requires Windows PowerShell x64' }
 if (Get-NetAdapter -Physical -ErrorAction SilentlyContinue) { throw 'Disconnect network adapters before the test' }
 
+if ($SafeProfileCycle -and ($RebootStage -eq 'Normal' -or !$ReleaseCheck -or $IncludeSystemProfile -or $OnlyUI)) {
+    throw 'Use SafeProfileCycle with ReleaseCheck and Prepare or Restore only'
+}
 $project = Split-Path $PSScriptRoot -Parent
 $runFolder = [IO.Directory]::CreateDirectory((Join-Path $env:USERPROFILE ('Проверка EXE ' + [guid]::NewGuid().ToString('N')))).FullName
 $script:LogFile = Join-Path $runFolder 'tweaks.log'
@@ -210,10 +213,145 @@ function Get-GuestFingerprint($t) {
             @($value.Path,$value.Name,$value.Exists,$value.Kind,$value.Value) | ConvertTo-Json -Compress
         }) -join '|')
     }
-    if ($t.Svc) { return "$($s.Start)/$($s.Delay.Exists)/$($s.Delay.Value)/$($s.Running)" }
+    if ($t.Svc) {
+        $read=Get-Service -Name $t.Svc
+        try {
+            return "$($s.Start)/$($s.Delay.Exists)/$($s.Delay.Kind)/$($s.Delay.Value)/$($s.Running)/$($read.StartType)/$($read.Status)"
+        } finally { $read.Dispose() }
+    }
     if ($t.Tasks) { return (@(foreach ($task in $s.Tasks) { "$($task.Path)$($task.Name)=$($task.Enabled)" }) -join '|') }
     if ($t.Id -eq 'power') { return $s.Scheme }
     throw "Unsupported test setting $($t.Id)"
+}
+# Keep the profile and manually added optional services in one undo transaction.
+function Get-GuestSafeSelection {
+    Add-Type -AssemblyName System.Windows.Forms
+    $lvT=New-Object System.Windows.Forms.ListView
+    try {
+        $lvT.CheckBoxes=$true
+        foreach ($t in $script:Tweaks) {
+            $row=$lvT.Items.Add($t.Id)
+            $row.Tag=$t
+        }
+        Select-Profile 1
+        $allowed='dopt','edge','faststart','menudelay','tele','ads','adid','websearch','copilot','widgets','endtask','fileext','launchto','noautoreboot','activity'
+        foreach ($row in $lvT.Items) {
+            $t=$row.Tag
+            if ($row.Checked -ne ($t.Level -eq 1)) { throw "Profile mismatch $($t.Id)" }
+            if (!$row.Checked) { continue }
+            if ($t.Id -notin $allowed -or $t.Risk -ne '⟦Low⟧' -or !$t.Items -or $t.Svc -or $t.Tasks) {
+                throw "Review profile entry $($t.Id)"
+            }
+            $t.Id
+        }
+    } finally { $lvT.Dispose() }
+}
+function Get-GuestOptionalServices {
+    foreach ($name in 'MapsBroker','AJRouter','Fax') {
+        $id='svc_'+$name
+        $t=$byId[$id]
+        if (!$t) {Report-Guest "Excluded $name absent"; continue}
+        if ($t.Svc -ne $name -or $t.SvcTarget -ne 4 -or $t.Items -or $t.Tasks) {throw "Unexpected service $id"}
+        $svc=Get-Service -Name $name
+        try {
+            if ($svc.DependentServices.Count -or $svc.Status -notin 'Running','Stopped' -or
+                $svc.StartType -notin 'Manual','Automatic' -or ($svc.Status -eq 'Running' -and !$svc.CanStop)) {
+                Report-Guest "Excluded $name dependencies or unsuitable state $($svc.StartType)/$($svc.Status)"
+                continue
+            }
+            Assert-TweakCompatible @{T=$t;Enable=$true}
+            $id
+        } finally { $svc.Dispose() }
+    }
+}
+function Test-GuestProfileState($stage,$ids) {
+    $wrong=@()
+    foreach ($id in $ids) {
+        $t=$byId[$id]
+        $ok=Test-Tweak $t -Strict
+        if ($t.Svc) {
+            $svc=Get-Service -Name $t.Svc
+            try {
+                $ok=$ok -and $svc.StartType -eq 'Disabled' -and $svc.Status -eq 'Stopped'
+                Report-Guest "$stage $id SCM=$($svc.StartType)/$($svc.Status)"
+            } finally { $svc.Dispose() }
+        }
+        if (!$ok) { $wrong+=$id }
+    }
+    if ($wrong.Count) { throw "$stage target mismatch $wrong" }
+    Report-Guest "PASS $stage verified $($ids.Count) targets"
+}
+function Get-GuestGuardState {
+    $keys='HKLM:\SYSTEM\CurrentControlSet\Services'
+    $state=foreach ($name in 'WinDefend','wuauserv','BITS','NcbService','Spooler','WSearch','LanmanServer','mpssvc') {
+        $value=Get-ValueSnapshot "$keys\$name" 'Start'
+        "$name=$($value.Exists)/$($value.Kind)/$($value.Value)"
+    }
+    $uac=Get-ValueSnapshot 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableLUA'
+    return ($state -join ',')+",UAC=$($uac.Exists)/$($uac.Kind)/$($uac.Value)"
+}
+function Invoke-GuestProfileCycle {
+    $profile=@(Get-GuestSafeSelection)
+    if (!$profile.Count) {throw 'Empty profile'}
+    Report-Guest "Profile level 1 ($($profile.Count)) $profile"
+    $file=Join-Path $env:LOCALAPPDATA ("TweakDock-profile-$ExpectedExeSha256.json")
+    if ($RebootStage -eq 'Prepare') {
+        $services=@(Get-GuestOptionalServices)
+        if (!$services.Count) {throw 'No eligible services'}
+        $ids=@($profile)+$services
+        $saved=@{Boot=$osInfo.LastBootUpTime.Ticks;First=$firstRecord;Before=@{};Guards=Get-GuestGuardState;Ids=$ids}
+        Report-Guest "Before boot=$($saved.Boot) $($saved.Guards)"
+        $changes=@(foreach ($id in $ids) {
+            $t=$byId[$id]
+            $saved.Before[$id]=Get-GuestFingerprint $t
+            Report-Guest "Before $id $($saved.Before[$id])"
+            if (Test-Tweak $t -Strict) {Report-Guest "Already active $id"; continue}
+            @{T=$t;Enable=$true}
+        })
+        $saved.Changed=@($changes.T.Id)
+        $saved | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $file -Encoding UTF8
+        Report-Guest "Applying $($saved.Changed.Count) settings $($saved.Changed)"
+        try {
+            Invoke-GuestBatch $changes $false
+            $current=Read-TweakJournal
+            if ($current.Pending -or ($current.Last.Before.Id -join ',') -ne ($saved.Changed -join ',')) {throw 'Incomplete journal'}
+            Test-GuestProfileState 'Applied' $ids
+            if ((Get-GuestGuardState) -cne $saved.Guards) {throw 'Protected state mismatch'}
+            Start-Sleep 5
+            Test-GuestHealth 'Before restart'
+            Report-Guest 'Ready for manual guest restart'
+        } catch {
+            if ((Read-TweakJournal).Last.Count) {Invoke-GuestBatch $null $true}
+            throw
+        }
+        return
+    }
+    $saved=Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+    $script:firstRecord=[long]$saved.First
+    $allowed=$profile+@('svc_MapsBroker','svc_AJRouter','svc_Fax')
+    if (!$journal.Last.Count -or ($journal.Last.Before.Id -join ',') -ne ($saved.Changed -join ',') -or
+        @($saved.Ids | Where-Object {$_ -notin $allowed}).Count -or
+        @($saved.Changed | Where-Object {$_ -notin $saved.Ids}).Count) {throw 'Unexpected profile journal'}
+    $failure=$null
+    try {
+        Report-Guest "Boot $($saved.Boot) -> $($osInfo.LastBootUpTime.Ticks)"
+        if ($osInfo.LastBootUpTime.Ticks -eq $saved.Boot) {throw 'No restart'}
+        Test-GuestProfileState 'Restarted' $saved.Ids
+        Test-GuestHealth 'After restart'
+    } catch { $failure=$_ }
+    finally { Invoke-GuestBatch $null $true }
+    $changed=@()
+    foreach ($id in $saved.Ids) {
+        $value=Get-GuestFingerprint $byId[$id]
+        if ($saved.Before.$id -cne $value) { $changed+=$id; Report-Guest "Mismatch $id $value" }
+        if ($byId[$id].Svc) { Report-Guest "Restored $id $value" }
+    }
+    if ($changed.Count) {throw "Restore mismatch $changed"}
+    $after=Read-TweakJournal
+    Assert-Guest (!$after.Pending -and !$after.Last.Count -and !$after.Baseline.Count) "Restored $($saved.Changed.Count) after restart, all original values verified, journal empty"
+    Assert-Guest ((Get-GuestGuardState) -ceq $saved.Guards) 'Protected startup types and UAC unchanged'
+    Test-GuestHealth 'After undo'
+    if ($failure) {throw $failure}
 }
 function Test-GuestRoundTrip([string]$name,[string[]]$ids) {
     $before=@{}
@@ -290,7 +428,10 @@ try {
         try { Assert-TweakCompatible @{T=$t;Enable=$true} } catch { $blocked=$_.Exception.Message.Contains('⟦NoDependents⟧') }
         Assert-Guest $blocked "$svc protected"
     }
-    if ($RebootStage -eq 'Normal') {
+    if ($SafeProfileCycle) {
+        Invoke-GuestProfileCycle
+        if ($RebootStage -eq 'Prepare') { return }
+    } elseif ($RebootStage -eq 'Normal') {
         Test-GuestRoundTrip 'Explorer' @('fileext','launchto','menudelay','taskview','searchbox')
         if ($script:WindowsBuild -ge 22000) {
             Test-GuestRoundTrip 'Windows11' @('taskleft','compact','endtask')
